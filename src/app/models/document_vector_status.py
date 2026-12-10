@@ -4,7 +4,17 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, text
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, UUIDPrimaryKey, schema_qualified
@@ -23,6 +33,12 @@ class DocumentVectorStatus(UUIDPrimaryKey, Base):
             "source_id",
             "embedding_model_id",
             name="uq_source_model_status",
+        ),
+        Index(
+            "idx_document_vector_status_retention",
+            "source_type",
+            "status",
+            "last_progress_at",
         ),
     )
 
@@ -46,6 +62,11 @@ class DocumentVectorStatus(UUIDPrimaryKey, Base):
         nullable=True,
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_progress_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=text("now()"),
+        nullable=False,
+    )
 
     embedding_model: Mapped["EmbeddingModel"] = relationship(
         back_populates="vector_statuses",

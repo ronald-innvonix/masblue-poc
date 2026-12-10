@@ -3,7 +3,7 @@
 An async FastAPI microservice scaffold intended to sit alongside an existing
 React/Node.js/PostgreSQL application. It validates the Node backend's JWTs and
 owns only its tables in the PostgreSQL `ai_chat` schema. Chat responses and
-streamed tokens are stubs; no vendor LLM or chat persistence is implemented yet.
+streamed tokens use the configured LLM provider, and chat history is persisted.
 
 ## Architecture
 
@@ -67,6 +67,64 @@ uv run alembic revision --autogenerate -m "describe change"
 ```
 
 Alembic creates and manages only the configured `DB_SCHEMA` (default `ai_chat`).
+`STORAGE_BASE_URL` is the trusted origin used to resolve relative policy document paths from the
+management database.
+`PUBLIC_DATABASE_URL` should point to the same database with a read-only role granted `SELECT` on
+`public.users`, `public.policies`, `public.policy_revisions`, `public.policy_documents`,
+`public.agency_staffs`, and `public.agency_policyholders`. In local development it falls back to
+`DATABASE_URL` when unset.
+
+After configuring an active embedding row in `ai_chat.models`, provision its vector index with
+`uv run python -m app.seeders.embedding_indexes` using a database role permitted to create indexes.
+Dimensions through 2,000 use `vector` HNSW; dimensions 2,001–4,000 use `halfvec` HNSW; larger
+dimensions remain supported with exact vector search. The PostgreSQL pgvector extension must be
+version 0.7.0 or newer for `halfvec`; the app database search path includes both `DB_SCHEMA` and
+`public` so extension types installed in `public` are visible.
+`uv run python -m app.seeders.models` prompts for a Gemini API key and activates the configured
+Gemini conversation model plus `gemini-embedding-2` at 3,072 dimensions. Gemini Embedding 2 queries
+and document chunks use Google's recommended retrieval task prefixes. The Gemini Developer API
+free tier may use submitted content to improve Google products; use synthetic data unless that
+data-use policy is acceptable for your documents.
+
+## RAG endpoints
+
+`POST /api/v1/chat` and `/api/v1/chat/stream` accept optional `intent` (`help` or `personal`),
+`policy_id`, `revision_id`, and `revision_label` fields. Policy and revision selectors can also be
+mentioned in the message. The selected policy and revision are stored in the conversation for follow-up
+turns. A request without an explicit intent uses a policy-language heuristic to select personal
+retrieval; other requests use published help manuals.
+
+`GET /api/v1/chat/conversations` lists only the authenticated user's conversations. Each item has
+`id`, `title`, `created_at`, and `last_conversed_at` (the newest message timestamp), ordered by
+`last_conversed_at` descending. A title is generated from the first query only. For a new streamed
+conversation, the first SSE data event contains `generated_title` and `conversation_id`, followed by
+the assistant's streamed `token` events.
+
+Manual ingestion is available at `POST /api/v1/manuals` (JSON) and `POST /api/v1/manuals/pdf`
+(multipart form). Both routes require an active, unblocked super admin. PDF uploads are converted to
+page text and optional image descriptions; the original binary is not retained. The PDF route streams
+Server-Sent Events (`text/event-stream`) for page and image progress, saved document state, chunk
+counts, active embedding-model state, failures, and completion. Clients should use `fetch()` and
+consume the response body stream because the upload is a multipart `POST`. Each embedding batch is
+committed as it succeeds; re-uploading the same PDF resumes after committed chunks. If image analysis
+is rate-limited, readable page text and successful image descriptions are still indexed and the final
+status is `partial_images`. Extracted page text stays in `module_content` while indexing is incomplete
+so a failed upload can resume. Once indexing is complete, the duplicate page text is removed from
+`module_content`; `document_chunk` remains the searchable text source and can seed a rebuild for a new
+embedding model. Normal chat retrieval selects only manual metadata and does not load large JSON
+content. Each chunk still stores text and one vector per model, so a 1,000-page PDF uses storage
+according to its chunk count and vector size. A background cleanup expires failed or interrupted
+manual vectors after `MANUAL_PARTIAL_VECTOR_RETENTION_DAYS` (30 by default), while retaining extracted
+text for `MANUAL_EXTRACTED_TEXT_RETENTION_DAYS` (90 by default) so a late retry can avoid vision calls.
+Expired partial vectors are not automatically rebuilt during chat; re-upload the PDF to restart
+indexing. After the extracted-text window expires, that re-upload must analyze the PDF again.
+Once a document is ready with the active embedding model, rows for superseded manual embedding models
+are removed; the active model's chunks remain as the source for a later rebuild. Cleanup runs every
+`MANUAL_RETENTION_CLEANUP_INTERVAL_HOURS` (24 by default) and uses a database advisory lock to avoid
+duplicate work across app instances.
+Policy RAG reads declarations from `public.policy_documents`
+only when the file is non-deleted, a declaration file, and visible to the policyholder; document
+generation status is not used as a filter.
 The migration environment sets that schema for the metadata and Alembic version
 table; it does not inspect or alter the Node application's tables. If this
 service later needs read access to existing application tables, give it a
@@ -93,8 +151,12 @@ test JWT; they do not require a live database or LLM.
 Either call the service directly from React (configure `CORS_ORIGINS`) or have
 the Node backend proxy requests. Forward the Node-issued JWT unchanged as a
 Bearer token. Configure `JWT_SECRET` for a shared HMAC key, or `JWT_PUBLIC_KEY`
-and `JWT_ALGORITHM` for public-key verification. This service validates tokens
-only; it does not issue them.
+and `JWT_ALGORITHM` for public-key verification. The management backend encrypts
+the UUID in the JWT `sub` claim with CryptoJS AES, so set `AES_SECRET_KEY` to the
+same value used by that issuer for policy and super-admin authorization. The
+service retains the encrypted subject for conversation ownership and resolves
+the decrypted UUID for public-user lookups. This service validates tokens only;
+it does not issue them.
 
 ```http
 POST /api/v1/chat
@@ -104,10 +166,57 @@ Content-Type: application/json
 {"message":"Hello","conversation_id":null}
 ```
 
-The stub response is JSON containing `conversation_id` and `message`. Streaming
-uses the same request shape at `POST /api/v1/chat/stream` and returns
-`text/event-stream` SSE frames with a `token` field, followed by `[DONE]`.
-Clients should treat the streamed content as temporary placeholder output.
+The response contains `conversation_id`, `message`, and optional `intent` and
+`citations`. With an active embedding model, retrieval grounds the response in
+the selected help or policy source. Streaming uses the same request shape at
+`POST /api/v1/chat/stream` and returns `text/event-stream` SSE frames with a
+`token` field, followed by `[DONE]`.
+
+### Test conversations and generated titles
+
+Start the API with the database migrated and a conversation model configured (for example,
+`uv run python -m app.seeders.models` prompts for a Gemini key). Use a Node-issued JWT accepted by
+this service's JWT configuration:
+
+```sh
+curl -sS http://localhost:8000/api/v1/chat \
+  -H 'Authorization: Bearer <node-issued-jwt>' \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"How do I update the mailing address on my account?"}'
+```
+
+Copy `conversation_id` from the response, then list the user's conversations:
+
+```sh
+curl -sS http://localhost:8000/api/v1/chat/conversations \
+  -H 'Authorization: Bearer <node-issued-jwt>'
+```
+
+The new row should include a concise generated `title` and both timestamps. Send a follow-up using
+the returned ID, call the list endpoint again, and confirm the conversation moves to the top and its
+`last_conversed_at` advances:
+
+```sh
+curl -sS http://localhost:8000/api/v1/chat \
+  -H 'Authorization: Bearer <node-issued-jwt>' \
+  -H 'Content-Type: application/json' \
+  -d '{"conversation_id":"<conversation-id>","message":"Can you explain the next step?"}'
+```
+
+To test streaming, use `curl -N` so SSE events are displayed as they arrive:
+
+```sh
+curl -N http://localhost:8000/api/v1/chat/stream \
+  -H 'Authorization: Bearer <node-issued-jwt>' \
+  -H 'Content-Type: application/json' \
+  -d '{"message":"What are the steps to file a claim?"}'
+```
+
+For a new conversation, the first JSON data event contains `generated_title`; subsequent events
+contain response tokens, and the stream ends with `[DONE]`. A follow-up request with the returned
+conversation ID should start with the conversation ID event and stream only response tokens.
+To test ownership isolation, repeat the list request with another user's JWT; the first user's
+conversations should not appear.
 
 `GET /api/v1/health` is a liveness probe and does not contact PostgreSQL.
 `GET /api/v1/ready` performs a database readiness check. Interactive docs are
@@ -120,5 +229,6 @@ complete variable list. `RATE_LIMIT_PER_MINUTE` is included as the future limit
 configuration, but enforcement is intentionally a placeholder. Use a shared
 Redis-backed limiter before scaling beyond one process.
 
-Future work is marked in code with `TODO(phase-2)` (persistence, Redis rate
-limiting, RAG/tool calling, summarization, and usage/cost tracking).
+Future work is marked in code with `TODO(phase-2)` (Redis rate limiting,
+summarization, and usage/cost tracking). Intent routing currently uses a
+policy-language heuristic; a model-based classifier remains future work.

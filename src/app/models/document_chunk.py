@@ -21,17 +21,16 @@ class DocumentChunk(UUIDPrimaryKey, Base):
     __tablename__ = "document_chunk"
     __table_args__ = (
         Index(
-            "idx_document_chunk_hnsw",
-            "embedding",
-            postgresql_using="hnsw",
-            postgresql_ops={"embedding": "vector_cosine_ops"},
-            postgresql_with={"m": 16, "ef_construction": 64},
-        ),
-        Index(
             "idx_document_chunk_tenant_filter",
             "embedding_model_id",
             "tenant_id",
             "policy_id",
+        ),
+        Index(
+            "idx_document_chunk_source_model",
+            "source_type",
+            "source_id",
+            "embedding_model_id",
         ),
         Index(
             "idx_document_chunk_fts",
@@ -52,7 +51,7 @@ class DocumentChunk(UUIDPrimaryKey, Base):
     section_ref: Mapped[str | None] = mapped_column(String(150), nullable=True)
     page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     chunk_text: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[list[float]] = mapped_column(Vector(1536), nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(), nullable=False)
     chunk_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata",
         JSONB,

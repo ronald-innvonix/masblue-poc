@@ -1,5 +1,6 @@
 """Anthropic Claude LLM provider backed by AsyncAnthropic."""
 
+from base64 import b64encode
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -84,6 +85,47 @@ class AnthropicProvider(LLMProvider):
             and isinstance(getattr(block, "text", None), str)
         ]
         return "".join(text_parts)
+
+    async def describe_image(self, image: bytes, prompt: str, config: ModelConfig) -> str:
+        """Ask an Anthropic vision model to describe a PDF image."""
+        kwargs: dict[str, Any] = {
+            "model": config.model,
+            "max_tokens": config.max_tokens or _DEFAULT_ANTHROPIC_MAX_TOKENS,
+            "temperature": 0,
+            "timeout": config.timeout_seconds,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": b64encode(image).decode("ascii"),
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        try:
+            response = await self._client.messages.create(**kwargs)
+        except (AnthropicError, TimeoutError) as exc:
+            logger.error(
+                "llm_image_analysis_failed",
+                provider=self.provider_name,
+                model=config.model,
+                error_type=type(exc).__name__,
+            )
+            raise LLMProviderError("Image analysis provider request failed") from exc
+        return "".join(
+            block.text
+            for block in response.content
+            if getattr(block, "type", None) == "text"
+            and isinstance(getattr(block, "text", None), str)
+        )
 
     async def _stream_tokens(
         self,

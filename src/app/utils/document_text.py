@@ -1,0 +1,109 @@
+"""Extract and chunk text from manual and policy PDF documents."""
+
+import re
+from collections.abc import Iterable
+from typing import Any, cast
+
+import pymupdf
+import tiktoken
+
+_TOKENIZER = tiktoken.get_encoding("cl100k_base")
+_PDF_LIBRARY: Any = cast(Any, pymupdf)
+
+
+def pdf_pages(pdf_bytes: bytes) -> list[tuple[int, str, list[bytes]]]:
+    """Extract page text and embedded image bytes from a PDF payload."""
+    pages: list[tuple[int, str, list[bytes]]] = []
+    try:
+        with _PDF_LIBRARY.open(stream=pdf_bytes, filetype="pdf") as document:
+            for page_index, page in enumerate(document, start=1):
+                images = []
+                for item in page.get_images():
+                    image = _PDF_LIBRARY.Pixmap(document, item[0])
+                    if image.n > 4:
+                        image = _PDF_LIBRARY.Pixmap(_PDF_LIBRARY.csRGB, image)
+                    images.append(image.tobytes("png"))
+                pages.append((page_index, page.get_text("text").strip(), images))
+    except (RuntimeError, ValueError) as exc:
+        raise ValueError("PDF could not be read") from exc
+    return pages
+
+
+def chunks_from_pages(
+    pages: Iterable[tuple[int, str]],
+    *,
+    max_tokens: int = 700,
+    overlap_tokens: int = 80,
+) -> list[tuple[str, int, str]]:
+    """Split page text at paragraph boundaries while retaining page citations."""
+    chunks: list[tuple[str, int, str]] = []
+    for page_number, page_text in pages:
+        paragraphs = [part.strip() for part in re.split(r"\n\s*\n", page_text) if part.strip()]
+        bounded_paragraphs: list[str] = []
+        for paragraph in paragraphs:
+            tokens = _TOKENIZER.encode(paragraph)
+            if len(tokens) <= max_tokens:
+                bounded_paragraphs.append(paragraph)
+                continue
+            bounded_paragraphs.extend(
+                _TOKENIZER.decode(tokens[offset : offset + max_tokens])
+                for offset in range(0, len(tokens), max_tokens)
+            )
+        active: list[str] = []
+        active_tokens = 0
+        for paragraph in bounded_paragraphs:
+            paragraph_tokens = len(_TOKENIZER.encode(paragraph))
+            if active and active_tokens + paragraph_tokens > max_tokens:
+                combined = "\n\n".join(active)
+                chunks.append((combined, page_number, _section_reference(combined)))
+                available_overlap = min(overlap_tokens, max_tokens - paragraph_tokens)
+                overlap = (
+                    _TOKENIZER.decode(_TOKENIZER.encode(combined)[-available_overlap:])
+                    if available_overlap > 0
+                    else ""
+                )
+                active = [overlap, paragraph] if overlap else [paragraph]
+                active_tokens = len(_TOKENIZER.encode(overlap)) + paragraph_tokens
+            else:
+                active.append(paragraph)
+                active_tokens += paragraph_tokens
+        if active:
+            combined = "\n\n".join(active)
+            chunks.append((combined, page_number, _section_reference(combined)))
+    return chunks
+
+
+def count_tokens(value: str) -> int:
+    """Return a stable approximate token count for stored document text."""
+    return len(_TOKENIZER.encode(value))
+
+
+def redact_pii(value: str, names: tuple[str, ...]) -> str:
+    """Remove common direct identifiers before text is embedded or sent to a model."""
+    for name in sorted(set(names), key=len, reverse=True):
+        if len(name) > 2:
+            value = re.sub(re.escape(name), "[REDACTED NAME]", value, flags=re.IGNORECASE)
+    value = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[REDACTED EMAIL]", value)
+    value = re.sub(r"\b\d{3}-\d{2}-\d{4}\b", "[REDACTED ID]", value)
+    value = re.sub(
+        r"\b\d{1,6}\s+[A-Za-z0-9.'# -]{2,60}\s"
+        r"(?:Street|St\.?|Avenue|Ave\.?|Road|Rd\.?|Boulevard|Blvd\.?|Drive|Dr\.?|"
+        r"Lane|Ln\.?|Court|Ct\.?|Way)\b",
+        "[REDACTED ADDRESS]",
+        value,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"(?<!\d)(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?!\d)",
+        "[REDACTED PHONE]",
+        value,
+    )
+
+
+def _section_reference(value: str) -> str:
+    """Find a concise heading-like line to use as a citation reference."""
+    for line in value.splitlines():
+        candidate = line.strip()
+        if 2 <= len(candidate) <= 150 and (candidate.isupper() or candidate[:1].isdigit()):
+            return candidate
+    return "Document text"

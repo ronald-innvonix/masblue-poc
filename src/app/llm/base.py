@@ -5,6 +5,8 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Literal
 
+from app.core.exceptions import LLMProviderError
+
 MessageRole = Literal["system", "user", "assistant"]
 
 
@@ -32,6 +34,11 @@ class LLMProvider(ABC):
     @abstractmethod
     async def generate(self, messages: list[ChatMessage], config: ModelConfig) -> str:
         """Generate a complete response for the given conversation messages."""
+
+    async def describe_image(self, image: bytes, prompt: str, config: ModelConfig) -> str:
+        """Describe an image when the configured provider supports vision input."""
+        _ = image, prompt, config
+        raise LLMProviderError("Configured provider does not support image input")
 
     @abstractmethod
     def stream(self, messages: list[ChatMessage], config: ModelConfig) -> AsyncIterator[str]:

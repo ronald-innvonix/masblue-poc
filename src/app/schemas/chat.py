@@ -12,13 +12,19 @@ class ChatRequest(BaseModel):
 
     message: str = Field(min_length=1, max_length=20_000)
     conversation_id: UUID | None = None
+    intent: str | None = Field(default=None, pattern=r"^(help|personal)$")
+    policy_id: UUID | None = None
+    revision_id: UUID | None = None
+    revision_label: str | None = Field(default=None, max_length=100)
 
 
 class ChatResponse(BaseModel):
-    """Stub assistant response shape."""
+    """Return an assistant reply and validated retrieval citations."""
 
     conversation_id: UUID | None
     message: str
+    intent: str | None = None
+    citations: list[dict[str, Any]] | None = None
 
 
 class MessageItem(BaseModel):
@@ -42,3 +48,18 @@ class ConversationMessagesResponse(BaseModel):
     page_size: int
     total: int
     messages: list[MessageItem]
+
+
+class ConversationListItem(BaseModel):
+    """Conversation summary for the authenticated user's conversation list."""
+
+    id: UUID
+    title: str | None
+    created_at: datetime
+    last_conversed_at: datetime | None
+
+
+class ConversationsResponse(BaseModel):
+    """List of conversations owned by the authenticated user."""
+
+    conversations: list[ConversationListItem]

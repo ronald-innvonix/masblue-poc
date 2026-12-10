@@ -20,6 +20,9 @@ dependencies = [
     "pgvector>=0.5.1",
     "openai>=3.59.0",
     "anthropic>=2.14.0",
+    "pymupdf>=2.2",
+    "python-multipart>=0.0.34",
+    "tiktoken>=0.14.0",
 ]
 
 [dependency-groups]
@@ -59,7 +62,7 @@ plugins = ["pydantic.mypy"]
 exclude = ["migrations/"]
 
 [[tool.mypy.overrides]]
-module = ["jwt.*", "gunicorn.*"]
+module = ["jwt.*", "gunicorn.*", "pymupdf"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

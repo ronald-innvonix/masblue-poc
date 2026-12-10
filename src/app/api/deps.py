@@ -9,17 +9,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ServiceConfigurationError, UnauthorizedError
 from app.core.security import decode_access_token
-from app.db.session import get_db
+from app.db.session import get_db, get_public_db
 from app.llm.base import LLMProvider
 from app.llm.factory import LLMFactory, ResolvedLLM
 from app.models.embedding_model import EmbeddingModelType
+from app.repositories.chunk_repo import ChunkRepository
 from app.repositories.conversation_repo import ConversationRepository
 from app.repositories.health_repo import HealthRepository
+from app.repositories.manual_document_repo import ManualDocumentRepository
 from app.repositories.message_repo import MessageRepository
 from app.repositories.model_repo import ModelRepository
+from app.repositories.policy_repo import PolicyRepository
+from app.repositories.vector_status_repo import VectorStatusRepository
 from app.schemas.common import CurrentUser
 from app.services.chat_service import ChatService
+from app.services.conversation_service import ConversationService
+from app.services.embedding_service import EmbeddingService
 from app.services.health_service import HealthService
+from app.services.manual_ingestion_service import ManualIngestionService
+from app.services.rag_service import RagService
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -109,6 +117,7 @@ def get_llm_provider(
 
 async def get_chat_service(
     session: Annotated[AsyncSession, Depends(get_db)],
+    public_session: Annotated[AsyncSession, Depends(get_public_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ChatService:
     """Use the active conversation model when configured, otherwise use env settings."""
@@ -128,8 +137,8 @@ async def get_chat_service(
             settings.llm_max_tokens,
             settings.llm_timeout_seconds,
         )
-        resolved = _chat_llm_cache.get(key)
-        if resolved is None:
+        cached = _chat_llm_cache.get(key)
+        if cached is None:
             resolved = LLMFactory.get_chat_llm_from_registry(
                 settings,
                 provider_name=model.provider,
@@ -138,6 +147,25 @@ async def get_chat_service(
                 model=model.model_name,
             )
             _chat_llm_cache[key] = resolved
+        else:
+            resolved = cached
+
+    rag_service: RagService | None = None
+    embedding_model = await ModelRepository(session).get_active_by_type(
+        EmbeddingModelType.EMBEDDING
+    )
+    if embedding_model is not None:
+        rag_service = RagService(
+            session=session,
+            embedding=EmbeddingService(embedding_model),
+            policies=PolicyRepository(public_session),
+            chunks=ChunkRepository(session),
+            manuals=ManualDocumentRepository(session),
+            statuses=VectorStatusRepository(session),
+            settings=settings,
+            vision_provider=resolved.provider,
+            vision_config=resolved.config,
+        )
 
     return ChatService(
         resolved.provider,
@@ -146,6 +174,66 @@ async def get_chat_service(
         session,
         ConversationRepository(session),
         MessageRepository(session),
+        rag=rag_service,
+    )
+
+
+async def get_conversation_service(
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> ConversationService:
+    """Provide the use case for listing the authenticated user's conversations."""
+    return ConversationService(ConversationRepository(session))
+
+
+async def get_manual_ingestion_service(
+    session: Annotated[AsyncSession, Depends(get_db)],
+    public_session: Annotated[AsyncSession, Depends(get_public_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ManualIngestionService:
+    """Construct the super-admin manual-ingestion use case from active models."""
+    embedding_model = await ModelRepository(session).get_active_by_type(
+        EmbeddingModelType.EMBEDDING
+    )
+    if embedding_model is None:
+        raise ServiceConfigurationError
+    conversation_model = await ModelRepository(session).get_active_by_type(
+        EmbeddingModelType.CONVERSATION
+    )
+    if conversation_model is None:
+        resolved = get_chat_llm(settings)
+    else:
+        if not conversation_model.provider or not conversation_model.model_name:
+            raise ServiceConfigurationError
+        key: _ProviderCacheKey = (
+            conversation_model.provider,
+            conversation_model.base_url,
+            conversation_model.api_key,
+            conversation_model.model_name,
+            settings.llm_temperature,
+            settings.llm_max_tokens,
+            settings.llm_timeout_seconds,
+        )
+        cached = _chat_llm_cache.get(key)
+        if cached is None:
+            resolved = LLMFactory.get_chat_llm_from_registry(
+                settings,
+                provider_name=conversation_model.provider,
+                api_key=conversation_model.api_key,
+                base_url=conversation_model.base_url,
+                model=conversation_model.model_name,
+            )
+            _chat_llm_cache[key] = resolved
+        else:
+            resolved = cached
+    return ManualIngestionService(
+        session=session,
+        manuals=ManualDocumentRepository(session),
+        chunks=ChunkRepository(session),
+        statuses=VectorStatusRepository(session),
+        policies=PolicyRepository(public_session),
+        embedding=EmbeddingService(embedding_model),
+        vision_provider=resolved.provider,
+        vision_config=resolved.config,
     )
 
 

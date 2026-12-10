@@ -12,3 +12,4 @@ class CurrentUser(BaseModel):
 
     user_id: str
     claims: dict[str, Any]
+    database_user_id: str | None = None

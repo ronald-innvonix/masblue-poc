@@ -1,5 +1,6 @@
 """OpenAI-compatible LLM provider covering OpenAI, Grok (xAI), Gemini, and local servers."""
 
+from base64 import b64encode
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -86,6 +87,43 @@ class OpenAICompatibleProvider(LLMProvider):
         if content is None:
             return ""
         return content
+
+    async def describe_image(self, image: bytes, prompt: str, config: ModelConfig) -> str:
+        """Ask an OpenAI-compatible vision model to describe a PDF image."""
+        encoded = b64encode(image).decode("ascii")
+        kwargs: dict[str, Any] = {
+            "model": config.model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{encoded}"},
+                        },
+                    ],
+                }
+            ],
+            "temperature": 0,
+            "timeout": config.timeout_seconds,
+        }
+        if config.max_tokens is not None:
+            kwargs["max_tokens"] = config.max_tokens
+        try:
+            response = await self._client.chat.completions.create(**kwargs)
+        except (OpenAIError, TimeoutError) as exc:
+            logger.error(
+                "llm_image_analysis_failed",
+                provider=self.provider_name,
+                model=config.model,
+                error_type=type(exc).__name__,
+            )
+            raise LLMProviderError("Image analysis provider request failed") from exc
+        choices = getattr(response, "choices", None) or []
+        if not choices or not choices[0].message.content:
+            raise LLMProviderError("Image analysis provider returned an empty response")
+        return str(choices[0].message.content)
 
     async def _stream_tokens(
         self,

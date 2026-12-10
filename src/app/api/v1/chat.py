@@ -10,20 +10,40 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_chat_service, get_current_user, rate_limit_placeholder
+from app.api.deps import (
+    get_chat_service,
+    get_conversation_service,
+    get_current_user,
+    rate_limit_placeholder,
+)
 from app.core.exceptions import AppError
 from app.db.session import get_db
 from app.repositories.conversation_repo import ConversationRepository
 from app.repositories.message_repo import MessageRepository
-from app.schemas.chat import ChatRequest, ChatResponse, ConversationMessagesResponse
+from app.schemas.chat import (
+    ChatRequest,
+    ChatResponse,
+    ConversationMessagesResponse,
+    ConversationsResponse,
+)
 from app.schemas.common import CurrentUser
 from app.services.chat_service import ChatService
+from app.services.conversation_service import ConversationService
 
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(
     dependencies=[Depends(rate_limit_placeholder)],
 )
+
+
+@router.get("/conversations", response_model=ConversationsResponse)
+async def get_conversations(
+    user: Annotated[CurrentUser, Depends(get_current_user)],
+    service: Annotated[ConversationService, Depends(get_conversation_service)],
+) -> ConversationsResponse:
+    """List the authenticated user's conversations, most recently active first."""
+    return await service.list_for_user(user.user_id)
 
 
 @router.get("/{conversation_id}/messages", response_model=ConversationMessagesResponse)
@@ -59,24 +79,33 @@ async def get_conversation_messages(
 @router.post("", response_model=ChatResponse)
 async def chat(
     payload: ChatRequest,
-    service: Annotated[ChatService, Depends(get_chat_service)],
     user: Annotated[CurrentUser, Depends(get_current_user)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
 ) -> ChatResponse:
     """Return an assistant reply for an authenticated request."""
-    conversation_id, answer = await service.generate_reply(
+    conversation_id, answer, intent, citations = await service.generate_reply(
         payload.message,
         user,
         payload.conversation_id,
+        intent=payload.intent,
+        policy_id=payload.policy_id,
+        revision_id=payload.revision_id,
+        revision_label=payload.revision_label,
     )
-    return ChatResponse(conversation_id=conversation_id, message=answer)
+    return ChatResponse(
+        conversation_id=conversation_id,
+        message=answer,
+        intent=intent,
+        citations=citations,
+    )
 
 
 @router.post("/stream")
 async def stream_chat(
     request: Request,
     payload: ChatRequest,
-    service: Annotated[ChatService, Depends(get_chat_service)],
     user: Annotated[CurrentUser, Depends(get_current_user)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
 ) -> StreamingResponse:
     """Stream assistant tokens using the browser-compatible SSE format."""
     request_id = str(getattr(request.state, "request_id", "unknown"))
@@ -88,10 +117,35 @@ async def stream_chat(
                 payload.message,
                 user,
                 payload.conversation_id,
+                intent=payload.intent,
+                policy_id=payload.policy_id,
+                revision_id=payload.revision_id,
+                revision_label=payload.revision_label,
             ):
                 yield f"data: {json.dumps(event)}\n\n"
         except AppError as exc:
-            error_payload = {"error": {"code": exc.code, "message": exc.message}}
+            cause_types: list[str] = []
+            cause: BaseException | None = exc
+            seen: set[int] = set()
+            while cause is not None and id(cause) not in seen:
+                cause_types.append(type(cause).__name__)
+                seen.add(id(cause))
+                cause = cause.__cause__ or cause.__context__
+            reason = (
+                "provider_rate_limit"
+                if "RateLimitError" in cause_types
+                else exc.code.lower()
+            )
+            error_payload = {
+                "error": {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "reason": reason,
+                    "error_type": type(exc).__name__,
+                    "cause_types": cause_types,
+                    "request_id": request_id,
+                }
+            }
             yield f"data: {json.dumps(error_payload)}\n\n"
         except Exception as exc:
             logger.error(
@@ -100,10 +154,26 @@ async def stream_chat(
                 exception_type=type(exc).__name__,
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
+            cause_types: list[str] = []
+            cause: BaseException | None = exc
+            seen: set[int] = set()
+            while cause is not None and id(cause) not in seen:
+                cause_types.append(type(cause).__name__)
+                seen.add(id(cause))
+                cause = cause.__cause__ or cause.__context__
+            reason = (
+                "database_operation_failed"
+                if type(exc).__module__.startswith("sqlalchemy")
+                else "unexpected_service_error"
+            )
             error_payload = {
                 "error": {
                     "code": "INTERNAL_SERVER_ERROR",
                     "message": "An unexpected error occurred",
+                    "reason": reason,
+                    "error_type": type(exc).__name__,
+                    "cause_types": cause_types,
+                    "request_id": request_id,
                 }
             }
             yield f"data: {json.dumps(error_payload)}\n\n"
