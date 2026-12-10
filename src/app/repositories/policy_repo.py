@@ -134,7 +134,7 @@ class PolicyRepository:
             .where(
                 PublicPolicyDocument.policy_id == policy_id,
                 PublicPolicyDocument.policy_revision_id == revision_id,
-                PublicPolicyDocument.type == "file",
+                cast(PublicPolicyDocument.type, String) == "file",
                 PublicPolicyDocument.doc_code == "declaration",
                 PublicPolicyDocument.is_visible_for_policyholder.is_(True),
                 PublicPolicyDocument.deleted_at.is_(None),

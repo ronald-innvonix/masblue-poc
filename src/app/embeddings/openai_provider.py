@@ -58,9 +58,21 @@ class OpenAICompatibleEmbeddingProvider(EmbeddingProvider):
             )
             raise LLMProviderError("Embedding provider request failed") from exc
 
-        vectors = [
-            list(item.embedding) for item in sorted(response.data, key=lambda item: item.index)
-        ]
+        indices = [item.index for item in response.data]
+        has_complete_indices = (
+            all(index is not None for index in indices)
+            and sorted(index for index in indices if index is not None)
+            == list(range(len(indices)))
+        )
+        data = (
+            sorted(
+                response.data,
+                key=lambda item: item.index if item.index is not None else 0,
+            )
+            if has_complete_indices
+            else response.data
+        )
+        vectors = [list(item.embedding) for item in data]
         if len(vectors) != len(texts) or any(len(vector) != self._dimensions for vector in vectors):
             raise LLMProviderError("Embedding provider returned incompatible dimensions")
         return vectors
