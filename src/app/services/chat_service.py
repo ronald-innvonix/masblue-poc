@@ -17,7 +17,11 @@ from app.schemas.common import CurrentUser
 from app.services.rag_service import RagContext, RagService
 
 DEFAULT_CHAT_SYSTEM_PROMPT = (
-    "You are the Masblue AI Assistant. Provide clear, concise, and helpful responses."
+    "You are the Masblue AI Assistant. Provide clear, concise, and helpful responses. "
+    "Use Markdown when it improves readability: use headings for distinct topics, numbered "
+    "lists for sequential steps, and bullets for options or key points. Nest related sub-points "
+    "under their parent item. Bold key terms sparingly. Keep simple answers as natural prose "
+    "without forcing headings, lists, or tables, and do not use HTML."
 )
 _PERSONAL_QUERY = re.compile(
     r"\b(policy|coverage|deductible|endorsement|declaration|premium|claim|insured)\b",

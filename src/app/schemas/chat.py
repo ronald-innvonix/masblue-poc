@@ -1,7 +1,7 @@
 """Chat endpoint request and response models."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,10 +19,11 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """Return an assistant reply and validated retrieval citations."""
+    """Return a Markdown assistant reply and validated retrieval citations."""
 
     conversation_id: UUID | None
     message: str
+    content_format: Literal["markdown"] = "markdown"
     intent: str | None = None
     citations: list[dict[str, Any]] | None = None
 
