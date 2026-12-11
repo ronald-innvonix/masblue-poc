@@ -166,11 +166,33 @@ Content-Type: application/json
 {"message":"Hello","conversation_id":null}
 ```
 
-The response contains `conversation_id`, `message`, and optional `intent` and
-`citations`. With an active embedding model, retrieval grounds the response in
-the selected help or policy source. Streaming uses the same request shape at
+The response contains `conversation_id`, `message`, `content_format` (`markdown`),
+and optional `intent` and `citations`. Assistant messages use Markdown when it
+helps readability, including nested bullet points and numbered steps. With an
+active embedding model, retrieval grounds the response in the selected help or
+policy source. Streaming uses the same request shape at
 `POST /api/v1/chat/stream` and returns `text/event-stream` SSE frames with a
-`token` field, followed by `[DONE]`.
+`token` field, followed by `[DONE]`; the initial conversation metadata event
+also includes `content_format: "markdown"`.
+
+#### Frontend rendering
+
+Render the assistant's `message` as Markdown rather than inserting it as plain
+text. In React, `react-markdown` with `remark-gfm` supports common formatting,
+including lists and tables:
+
+```jsx
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+
+<ReactMarkdown remarkPlugins={[remarkGfm]}>{message}</ReactMarkdown>
+```
+
+For streamed responses, concatenate each SSE `token` value and render the
+accumulated string as Markdown as it grows. The renderer should handle partial
+Markdown while streaming. Keep user messages as plain text, and do not render
+assistant content with `dangerouslySetInnerHTML`; if you enable raw HTML in a
+Markdown renderer, sanitize it with a strict allowlist.
 
 ### Test conversations and generated titles
 

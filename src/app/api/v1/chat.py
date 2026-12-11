@@ -122,6 +122,8 @@ async def stream_chat(
                 revision_id=payload.revision_id,
                 revision_label=payload.revision_label,
             ):
+                if "conversation_id" in event:
+                    event["content_format"] = "markdown"
                 yield f"data: {json.dumps(event)}\n\n"
         except AppError as exc:
             cause_types: list[str] = []
