@@ -11,18 +11,23 @@ _TOKENIZER = tiktoken.get_encoding("cl100k_base")
 _PDF_LIBRARY: Any = cast(Any, pymupdf)
 
 
-def pdf_pages(pdf_bytes: bytes) -> list[tuple[int, str, list[bytes]]]:
-    """Extract page text and embedded image bytes from a PDF payload."""
+def pdf_pages(
+    pdf_bytes: bytes,
+    *,
+    include_images: bool = True,
+) -> list[tuple[int, str, list[bytes]]]:
+    """Extract page text and optionally embedded image bytes from a PDF payload."""
     pages: list[tuple[int, str, list[bytes]]] = []
     try:
         with _PDF_LIBRARY.open(stream=pdf_bytes, filetype="pdf") as document:
             for page_index, page in enumerate(document, start=1):
                 images = []
-                for item in page.get_images():
-                    image = _PDF_LIBRARY.Pixmap(document, item[0])
-                    if image.n > 4:
-                        image = _PDF_LIBRARY.Pixmap(_PDF_LIBRARY.csRGB, image)
-                    images.append(image.tobytes("png"))
+                if include_images:
+                    for item in page.get_images():
+                        image = _PDF_LIBRARY.Pixmap(document, item[0])
+                        if image.n > 4:
+                            image = _PDF_LIBRARY.Pixmap(_PDF_LIBRARY.csRGB, image)
+                        images.append(image.tobytes("png"))
                 pages.append((page_index, page.get_text("text").strip(), images))
     except (RuntimeError, ValueError) as exc:
         raise ValueError("PDF could not be read") from exc

@@ -307,7 +307,7 @@ class RagService:
         await self._session.commit()
         try:
             try:
-                pages = pdf_pages(pdf_bytes)
+                pages = pdf_pages(pdf_bytes, include_images=False)
             except ValueError as exc:
                 raise AppError(
                     "INVALID_POLICY_DOCUMENT",
