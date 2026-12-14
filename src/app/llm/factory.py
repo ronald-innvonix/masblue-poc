@@ -28,6 +28,8 @@ class ResolvedLLM:
 
     provider: LLMProvider
     config: ModelConfig
+    provider_name: str = ""
+    base_url: str | None = None
 
 
 class LLMFactory:
@@ -103,7 +105,12 @@ class LLMFactory:
             model=settings.llm_model,
             timeout_seconds=settings.llm_timeout_seconds,
         )
-        return ResolvedLLM(provider=provider, config=config)
+        return ResolvedLLM(
+            provider=provider,
+            config=config,
+            provider_name=settings.llm_provider,
+            base_url=settings.llm_base_url,
+        )
 
     @classmethod
     def get_chat_llm_from_registry(
@@ -129,7 +136,12 @@ class LLMFactory:
             model=model,
             timeout_seconds=settings.llm_timeout_seconds,
         )
-        return ResolvedLLM(provider=provider, config=config)
+        return ResolvedLLM(
+            provider=provider,
+            config=config,
+            provider_name=provider_name,
+            base_url=base_url,
+        )
 
     @classmethod
     def get_intent_llm(cls, settings: Settings) -> ResolvedLLM:
@@ -153,7 +165,12 @@ class LLMFactory:
             model=model,
             timeout_seconds=timeout_seconds,
         )
-        return ResolvedLLM(provider=provider, config=config)
+        return ResolvedLLM(
+            provider=provider,
+            config=config,
+            provider_name=provider_name,
+            base_url=base_url,
+        )
 
     @classmethod
     def get_chat_provider(cls, settings: Settings) -> LLMProvider:

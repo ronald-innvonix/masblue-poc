@@ -13,6 +13,7 @@ from app.models.public_policy import (
     PublicPolicy,
     PublicPolicyDocument,
     PublicPolicyRevision,
+    PublicPolicyTerm,
     PublicUser,
 )
 
@@ -29,5 +30,6 @@ __all__ = [
     "PublicPolicy",
     "PublicPolicyDocument",
     "PublicPolicyRevision",
+    "PublicPolicyTerm",
     "PublicUser",
 ]

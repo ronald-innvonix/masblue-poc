@@ -8,12 +8,41 @@ import structlog
 from openai import AsyncOpenAI, OpenAIError
 
 from app.core.exceptions import LLMProviderError
-from app.llm.base import ChatMessage, LLMProvider, ModelConfig
+from app.llm.base import (
+    ChatMessage,
+    GenerationResult,
+    LLMProvider,
+    ModelConfig,
+    StreamEvent,
+    TokenUsage,
+)
 
 logger = structlog.get_logger(__name__)
 
 GROK_DEFAULT_BASE_URL = "https://api.x.ai/v1"
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+
+
+def _is_gpt5_reasoning_model(model: str) -> bool:
+    """Return whether model defaults to GPT-5 reasoning behavior."""
+    return model.lower().split("/")[-1].startswith("gpt-5")
+
+
+def _provider_error_fields(exc: Exception) -> dict[str, Any]:
+    """Return safe provider error metadata without logging request or response text."""
+    fields: dict[str, Any] = {"error_type": type(exc).__name__}
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        fields["http_status"] = status_code
+
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        for key in ("code", "param"):
+            value = error.get(key)
+            if isinstance(value, str | int):
+                fields[f"provider_{key}"] = value
+    return fields
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -52,16 +81,45 @@ class OpenAICompatibleProvider(LLMProvider):
         kwargs: dict[str, Any] = {
             "model": config.model,
             "messages": OpenAICompatibleProvider._format_messages(messages),
-            "temperature": config.temperature,
             "stream": stream,
             "timeout": config.timeout_seconds,
         }
+        # GPT-5 reasoning models default to medium effort. OpenAI rejects
+        # sampling parameters such as temperature unless reasoning_effort is
+        # explicitly set to none, so let the model use its default behavior.
+        if not _is_gpt5_reasoning_model(config.model):
+            kwargs["temperature"] = config.temperature
         if config.max_tokens is not None:
-            kwargs["max_tokens"] = config.max_tokens
+            token_limit_param = (
+                "max_completion_tokens"
+                if _is_gpt5_reasoning_model(config.model)
+                else "max_tokens"
+            )
+            kwargs[token_limit_param] = config.max_tokens
+        if stream:
+            kwargs["stream_options"] = {"include_usage": True}
         return kwargs
+
+    @staticmethod
+    def _token_usage(value: Any) -> TokenUsage:
+        usage = getattr(value, "usage", None)
+        input_tokens = getattr(usage, "prompt_tokens", None)
+        output_tokens = getattr(usage, "completion_tokens", None)
+        return TokenUsage(
+            input_tokens=input_tokens if isinstance(input_tokens, int) else None,
+            output_tokens=output_tokens if isinstance(output_tokens, int) else None,
+        )
 
     async def generate(self, messages: list[ChatMessage], config: ModelConfig) -> str:
         """Generate a complete response via the OpenAI chat completions endpoint."""
+        return (await self.generate_with_usage(messages, config)).text
+
+    async def generate_with_usage(
+        self,
+        messages: list[ChatMessage],
+        config: ModelConfig,
+    ) -> GenerationResult:
+        """Generate a complete response and capture provider-reported token usage."""
         try:
             response = await self._client.chat.completions.create(
                 **self._build_kwargs(messages, config, stream=False),
@@ -71,7 +129,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 "llm_generate_failed",
                 provider=self.provider_name,
                 model=config.model,
-                error_type=type(exc).__name__,
+                **_provider_error_fields(exc),
             )
             raise LLMProviderError() from exc
 
@@ -85,8 +143,8 @@ class OpenAICompatibleProvider(LLMProvider):
             raise LLMProviderError("Upstream LLM returned an empty response")
         content: str | None = choices[0].message.content
         if content is None:
-            return ""
-        return content
+            content = ""
+        return GenerationResult(text=content, usage=self._token_usage(response))
 
     async def describe_image(self, image: bytes, prompt: str, config: ModelConfig) -> str:
         """Ask an OpenAI-compatible vision model to describe a PDF image."""
@@ -105,11 +163,17 @@ class OpenAICompatibleProvider(LLMProvider):
                     ],
                 }
             ],
-            "temperature": 0,
             "timeout": config.timeout_seconds,
         }
+        if not _is_gpt5_reasoning_model(config.model):
+            kwargs["temperature"] = 0
         if config.max_tokens is not None:
-            kwargs["max_tokens"] = config.max_tokens
+            token_limit_param = (
+                "max_completion_tokens"
+                if _is_gpt5_reasoning_model(config.model)
+                else "max_tokens"
+            )
+            kwargs[token_limit_param] = config.max_tokens
         try:
             response = await self._client.chat.completions.create(**kwargs)
         except (OpenAIError, TimeoutError) as exc:
@@ -117,7 +181,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 "llm_image_analysis_failed",
                 provider=self.provider_name,
                 model=config.model,
-                error_type=type(exc).__name__,
+                **_provider_error_fields(exc),
             )
             raise LLMProviderError("Image analysis provider request failed") from exc
         choices = getattr(response, "choices", None) or []
@@ -131,30 +195,51 @@ class OpenAICompatibleProvider(LLMProvider):
         config: ModelConfig,
     ) -> AsyncIterator[str]:
         """Yield non-empty delta text chunks from a streaming completion response."""
+        async for event in self._stream_events(messages, config):
+            if event.text:
+                yield event.text
+
+    async def _stream_events(
+        self,
+        messages: list[ChatMessage],
+        config: ModelConfig,
+    ) -> AsyncIterator[StreamEvent]:
+        """Yield text deltas and the provider's terminal usage data."""
         try:
             stream = await self._client.chat.completions.create(
                 **self._build_kwargs(messages, config, stream=True),
             )
+            usage = TokenUsage()
             async for chunk in stream:
+                usage = self._token_usage(chunk)
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
                     continue
                 delta = choices[0].delta
                 token: str | None = getattr(delta, "content", None)
                 if token:
-                    yield token
+                    yield StreamEvent(text=token)
+            yield StreamEvent(usage=usage)
         except (OpenAIError, TimeoutError) as exc:
             logger.error(
                 "llm_stream_failed",
                 provider=self.provider_name,
                 model=config.model,
-                error_type=type(exc).__name__,
+                **_provider_error_fields(exc),
             )
             raise LLMProviderError() from exc
 
     def stream(self, messages: list[ChatMessage], config: ModelConfig) -> AsyncIterator[str]:
         """Return an async iterator of text deltas from the completion stream."""
         return self._stream_tokens(messages, config)
+
+    def stream_with_usage(
+        self,
+        messages: list[ChatMessage],
+        config: ModelConfig,
+    ) -> AsyncIterator[StreamEvent]:
+        """Return streamed text and terminal usage metadata."""
+        return self._stream_events(messages, config)
 
     async def close(self) -> None:
         """Close the underlying AsyncOpenAI HTTP client."""

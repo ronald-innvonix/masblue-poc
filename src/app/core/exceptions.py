@@ -104,12 +104,8 @@ async def handle_validation_error(
 def _validation_detail(error: dict[str, object]) -> dict[str, str]:
     """Translate a Pydantic error into a safe field name and plain message."""
     location = error.get("loc", ())
-    parts = list(location) if isinstance(location, (tuple, list)) else []
-    source = (
-        str(parts.pop(0))
-        if parts and parts[0] in {"body", "query", "path"}
-        else ""
-    )
+    parts = list(location) if isinstance(location, tuple | list) else []
+    source = str(parts.pop(0)) if parts and parts[0] in {"body", "query", "path"} else ""
     field = ".".join(str(part) for part in parts if not isinstance(part, int))
     if not field:
         field = {

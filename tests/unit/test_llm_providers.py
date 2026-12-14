@@ -56,10 +56,15 @@ class _FakeAsyncOpenAI:
                     yield SimpleNamespace(
                         choices=[SimpleNamespace(delta=SimpleNamespace(content=token))]
                     )
+                yield SimpleNamespace(
+                    choices=[],
+                    usage=SimpleNamespace(prompt_tokens=11, completion_tokens=7),
+                )
 
             return _gen()
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=self._reply))]
+            choices=[SimpleNamespace(message=SimpleNamespace(content=self._reply))],
+            usage=SimpleNamespace(prompt_tokens=11, completion_tokens=7),
         )
 
     async def close(self) -> None:
@@ -86,7 +91,10 @@ class _FakeAsyncAnthropic:
         self.calls.append(kwargs)
         if self._error is not None:
             raise self._error
-        return SimpleNamespace(content=[SimpleNamespace(type="text", text=self._reply)])
+        return SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=self._reply)],
+            usage=SimpleNamespace(input_tokens=13, output_tokens=9),
+        )
 
     def _stream(self, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
@@ -102,7 +110,10 @@ class _FakeAsyncAnthropic:
                     for token in tokens:
                         yield token
 
-                return SimpleNamespace(text_stream=_text_gen())
+                async def _final_message() -> Any:
+                    return SimpleNamespace(usage=SimpleNamespace(input_tokens=13, output_tokens=9))
+
+                return SimpleNamespace(text_stream=_text_gen(), get_final_message=_final_message)
 
             async def __aexit__(self, *_: object) -> None:
                 return None
@@ -146,6 +157,9 @@ class _FakeProvider(LLMProvider):
         self.seen_messages = messages
         self.seen_config = config
         return self._gen()
+
+    async def close(self) -> None:
+        return None
 
 
 def test_factory_resolves_supported_providers() -> None:
@@ -238,6 +252,11 @@ async def test_openai_compatible_provider_generate_and_stream() -> None:
 
     chunks = [token async for token in provider.stream(messages, config)]
     assert chunks == ["Hello ", "world"]
+    usage_events = [event async for event in provider.stream_with_usage(messages, config)]
+    assert usage_events[-1].usage is not None
+    assert usage_events[-1].usage.input_tokens == 11
+    assert usage_events[-1].usage.output_tokens == 7
+    assert fake_client.calls[-1]["stream_options"] == {"include_usage": True}
 
     failing_client = _FakeAsyncOpenAI(
         error=OpenAIConnectionError(request=httpx.Request("POST", "https://api.x.ai/v1"))
@@ -245,6 +264,26 @@ async def test_openai_compatible_provider_generate_and_stream() -> None:
     failing_provider = GrokProvider(api_key="test-key", client=failing_client)  # type: ignore[arg-type]
     with pytest.raises(LLMProviderError):
         await failing_provider.generate(messages, config)
+
+
+async def test_gpt5_requests_omit_sampling_params_and_use_completion_token_limit() -> None:
+    """GPT-5 reasoning requests omit temperature and use the current token limit field."""
+    fake_client = _FakeAsyncOpenAI()
+    provider = OpenAIProvider(api_key="test-key", client=fake_client)  # type: ignore[arg-type]
+    config = ModelConfig(model="gpt-5.5", temperature=0.0, max_tokens=512)
+    messages = [ChatMessage(role="user", content="Extract the premium")]
+
+    await provider.generate(messages, config)
+    chat_call = fake_client.calls[-1]
+    assert "temperature" not in chat_call
+    assert chat_call["max_completion_tokens"] == 512
+    assert "max_tokens" not in chat_call
+
+    await provider.describe_image(b"image", "Read the page", config)
+    image_call = fake_client.calls[-1]
+    assert "temperature" not in image_call
+    assert image_call["max_completion_tokens"] == 512
+    assert "max_tokens" not in image_call
 
 
 async def test_anthropic_provider_generate_and_stream() -> None:
@@ -261,6 +300,9 @@ async def test_anthropic_provider_generate_and_stream() -> None:
     assert result == "Claude reply"
     assert fake_client.calls[0]["system"] == "You help policyholders."
     assert fake_client.calls[0]["messages"] == [{"role": "user", "content": "What is covered?"}]
+    generated = await provider.generate_with_usage(messages, config)
+    assert generated.usage.input_tokens == 13
+    assert generated.usage.output_tokens == 9
 
     chunks = [token async for token in provider.stream(messages, config)]
     assert chunks == ["Hi ", "from ", "Claude"]

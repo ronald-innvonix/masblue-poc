@@ -8,7 +8,14 @@ import structlog
 from anthropic import AnthropicError, AsyncAnthropic
 
 from app.core.exceptions import LLMProviderError
-from app.llm.base import ChatMessage, LLMProvider, ModelConfig
+from app.llm.base import (
+    ChatMessage,
+    GenerationResult,
+    LLMProvider,
+    ModelConfig,
+    StreamEvent,
+    TokenUsage,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -67,6 +74,14 @@ class AnthropicProvider(LLMProvider):
 
     async def generate(self, messages: list[ChatMessage], config: ModelConfig) -> str:
         """Generate a complete response via Anthropic's Messages API."""
+        return (await self.generate_with_usage(messages, config)).text
+
+    async def generate_with_usage(
+        self,
+        messages: list[ChatMessage],
+        config: ModelConfig,
+    ) -> GenerationResult:
+        """Generate a response and preserve Anthropic's input/output token counts."""
         try:
             response = await self._client.messages.create(**self._build_kwargs(messages, config))
         except (AnthropicError, TimeoutError) as exc:
@@ -84,7 +99,16 @@ class AnthropicProvider(LLMProvider):
             if getattr(block, "type", None) == "text"
             and isinstance(getattr(block, "text", None), str)
         ]
-        return "".join(text_parts)
+        usage = getattr(response, "usage", None)
+        input_tokens = getattr(usage, "input_tokens", None)
+        output_tokens = getattr(usage, "output_tokens", None)
+        return GenerationResult(
+            text="".join(text_parts),
+            usage=TokenUsage(
+                input_tokens=input_tokens if isinstance(input_tokens, int) else None,
+                output_tokens=output_tokens if isinstance(output_tokens, int) else None,
+            ),
+        )
 
     async def describe_image(self, image: bytes, prompt: str, config: ModelConfig) -> str:
         """Ask an Anthropic vision model to describe a PDF image."""
@@ -133,12 +157,32 @@ class AnthropicProvider(LLMProvider):
         config: ModelConfig,
     ) -> AsyncIterator[str]:
         """Yield text chunks from Anthropic's streaming Messages API."""
+        async for event in self._stream_events(messages, config):
+            if event.text:
+                yield event.text
+
+    async def _stream_events(
+        self,
+        messages: list[ChatMessage],
+        config: ModelConfig,
+    ) -> AsyncIterator[StreamEvent]:
+        """Yield text deltas and final provider usage for a streaming response."""
         try:
             kwargs = self._build_kwargs(messages, config)
             async with self._client.messages.stream(**kwargs) as stream:
                 async for text in stream.text_stream:
                     if text:
-                        yield text
+                        yield StreamEvent(text=text)
+                response = await stream.get_final_message()
+            usage = getattr(response, "usage", None)
+            input_tokens = getattr(usage, "input_tokens", None)
+            output_tokens = getattr(usage, "output_tokens", None)
+            yield StreamEvent(
+                usage=TokenUsage(
+                    input_tokens=input_tokens if isinstance(input_tokens, int) else None,
+                    output_tokens=output_tokens if isinstance(output_tokens, int) else None,
+                )
+            )
         except (AnthropicError, TimeoutError) as exc:
             logger.error(
                 "llm_stream_failed",
@@ -151,6 +195,14 @@ class AnthropicProvider(LLMProvider):
     def stream(self, messages: list[ChatMessage], config: ModelConfig) -> AsyncIterator[str]:
         """Return an async iterator of streamed text deltas."""
         return self._stream_tokens(messages, config)
+
+    def stream_with_usage(
+        self,
+        messages: list[ChatMessage],
+        config: ModelConfig,
+    ) -> AsyncIterator[StreamEvent]:
+        """Return streamed text and final usage metadata."""
+        return self._stream_events(messages, config)
 
     async def close(self) -> None:
         """Close the underlying AsyncAnthropic HTTP client."""

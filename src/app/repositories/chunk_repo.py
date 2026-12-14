@@ -23,6 +23,8 @@ class RetrievedChunk:
     section_ref: str | None
     page_number: int | None
     metadata: dict[str, Any]
+    semantic_similarity: float | None = None
+    keyword_match: bool = False
 
 
 class ChunkRepository:
@@ -102,7 +104,9 @@ class ChunkRepository:
     ) -> int:
         """Count vectors already committed for a source and embedding model."""
         result = await self._session.execute(
-            select(func.count()).select_from(DocumentChunk).where(
+            select(func.count())
+            .select_from(DocumentChunk)
+            .where(
                 DocumentChunk.source_type == source_type,
                 DocumentChunk.source_id == source_id,
                 DocumentChunk.embedding_model_id == embedding_model_id,
@@ -209,10 +213,15 @@ class ChunkRepository:
         limit: int = 8,
     ) -> list[RetrievedChunk]:
         """Return vector and keyword candidates restricted to the selected tenant."""
+        if type(dimensions) is not int or not 1 <= dimensions <= 16_000:
+            raise ValueError("Invalid embedding dimensions")
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Retrieval limit must be a positive integer")
+        limit = min(limit, 8)
         vector_type = "halfvec" if dimensions > 2000 else "vector"
         vector_expression = f"embedding::{vector_type}({dimensions})"
         tenant_predicate = "tenant_id IS NULL" if tenant_id is None else "tenant_id = :tenant_id"
-        base_predicate = f"embedding_model_id = '{embedding_model_id}'::uuid AND {tenant_predicate}"
+        base_predicate = f"embedding_model_id = :embedding_model_id AND {tenant_predicate}"
         if policy_id is not None:
             base_predicate += " AND policy_id = :policy_id AND source_type = 'policy_document'"
             if source_id is not None:
@@ -228,6 +237,7 @@ class ChunkRepository:
         ).bindparams(bindparam("embedding", type_=Vector()))
         params: dict[str, Any] = {
             "embedding": embedding,
+            "embedding_model_id": embedding_model_id,
             "tenant_id": tenant_id,
             "limit": limit,
         }
@@ -240,23 +250,37 @@ class ChunkRepository:
         keyword_statement = text(
             """SELECT id, source_type, source_id, chunk_text, section_ref, page_number,
                 metadata, ts_rank_cd(to_tsvector('english', chunk_text),
-                plainto_tsquery('english', :query)) AS rank FROM document_chunk
+                websearch_to_tsquery('english', :query)) AS rank FROM document_chunk
                 WHERE """
             + base_predicate
             + " AND to_tsvector('english', chunk_text) @@ "
-            "plainto_tsquery('english', :query) ORDER BY rank DESC LIMIT :limit"
+            "websearch_to_tsquery('english', :query) ORDER BY rank DESC LIMIT :limit"
         )
         keyword_result = await self._session.execute(
             keyword_statement,
             {**params, "query": query},
         )
 
-        ranked: dict[UUID, tuple[float, Any]] = {}
-        for result_rows in (vector_result.mappings().all(), keyword_result.mappings().all()):
+        ranked: dict[UUID, tuple[float, Any, float | None, bool]] = {}
+        for source_index, result_rows in enumerate(
+            (vector_result.mappings().all(), keyword_result.mappings().all())
+        ):
             for rank, row in enumerate(result_rows, start=1):
                 chunk_id = row["id"]
-                score, _ = ranked.get(chunk_id, (0.0, row))
-                ranked[chunk_id] = (score + 1.0 / (60 + rank), row)
+                score, prior_row, similarity, keyword_match = ranked.get(
+                    chunk_id,
+                    (0.0, row, None, False),
+                )
+                if source_index == 0:
+                    similarity = 1.0 - float(row["distance"])
+                else:
+                    keyword_match = True
+                ranked[chunk_id] = (
+                    score + 1.0 / (60 + rank),
+                    prior_row,
+                    similarity,
+                    keyword_match,
+                )
         ordered = sorted(ranked.values(), key=lambda item: item[0], reverse=True)[:limit]
         return [
             RetrievedChunk(
@@ -267,6 +291,8 @@ class ChunkRepository:
                 section_ref=row["section_ref"],
                 page_number=row["page_number"],
                 metadata=dict(row["metadata"] or {}),
+                semantic_similarity=similarity,
+                keyword_match=keyword_match,
             )
-            for _, row in ordered
+            for _, row, similarity, keyword_match in ordered
         ]

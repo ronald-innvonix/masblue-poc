@@ -1,9 +1,10 @@
 """Read-only mappings for policy data owned by the management backend."""
 
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import Boolean, DateTime, String, Uuid
+from sqlalchemy import Boolean, DateTime, Numeric, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -33,6 +34,11 @@ class PublicPolicy(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     policy_code: Mapped[str] = mapped_column(String, nullable=False)
+    total_premium: Mapped[Decimal | None] = mapped_column(Numeric(20, 2))
+    effective_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expiry_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    current_policy_status: Mapped[str | None] = mapped_column(String)
     policy_holder_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     agent_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -47,9 +53,23 @@ class PublicPolicyRevision(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     policy_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    policy_term_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     revision_label: Mapped[str | None] = mapped_column(String)
+    end_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     policy_payment: Mapped[bool] = mapped_column(Boolean, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PublicPolicyTerm(Base):
+    """Expose the term dates attached to one policy revision."""
+
+    __tablename__ = "policy_terms"
+    __table_args__ = {"schema": "public"}
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    effective_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expiration_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

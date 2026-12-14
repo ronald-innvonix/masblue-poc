@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -33,6 +34,8 @@ async def initialize_database() -> None:
     if _engine is not None:
         return
     settings = get_settings()
+    if settings.app_env.lower() == "production" and not settings.public_database_url:
+        raise RuntimeError("PUBLIC_DATABASE_URL is required in production")
     _engine = create_async_engine(
         settings.database_url,
         pool_pre_ping=True,
@@ -42,7 +45,12 @@ async def initialize_database() -> None:
     _public_engine = create_async_engine(
         settings.public_database_url or settings.database_url,
         pool_pre_ping=True,
-        connect_args={"server_settings": {"search_path": "public"}},
+        connect_args={
+            "server_settings": {
+                "search_path": "public",
+                "default_transaction_read_only": "on",
+            }
+        },
     )
     _public_session_factory = async_sessionmaker(_public_engine, expire_on_commit=False)
 
@@ -74,4 +82,7 @@ async def get_public_db() -> AsyncIterator[AsyncSession]:
     if _public_session_factory is None:
         raise RuntimeError("Public database is not initialized; application lifespan is not active")
     async with _public_session_factory() as session:
+        # Enforce read-only behavior at the transaction level even when local development
+        # falls back to DATABASE_URL. Production should still use a least-privilege DB role.
+        await session.execute(text("SET TRANSACTION READ ONLY"))
         yield session

@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     manual_partial_vector_retention_days: int = Field(default=30, gt=0, le=3650)
     manual_extracted_text_retention_days: int = Field(default=90, gt=0, le=3650)
     manual_retention_cleanup_interval_hours: int = Field(default=24, gt=0, le=168)
+    rag_min_similarity: float = Field(default=0.45, ge=0.0, le=1.0)
 
     model_config = SettingsConfigDict(
         env_file=".env",

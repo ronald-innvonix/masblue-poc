@@ -56,6 +56,8 @@ class MessageItem(BaseModel):
     content: str
     citations: list[dict[str, Any]] | None
     intent: str | None
+    input_tokens: int | None
+    output_tokens: int | None
     created_at: datetime
 
 

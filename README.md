@@ -72,7 +72,13 @@ management database.
 `PUBLIC_DATABASE_URL` should point to the same database with a read-only role granted `SELECT` on
 `public.users`, `public.policies`, `public.policy_revisions`, `public.policy_documents`,
 `public.agency_staffs`, and `public.agency_policyholders`. In local development it falls back to
-`DATABASE_URL` when unset.
+`DATABASE_URL` when unset; public-schema sessions are still forced into read-only transactions.
+Production requires an explicit `PUBLIC_DATABASE_URL` so the app cannot silently use its AI-schema
+database credentials for management data.
+Policy retrieval uses the configured chat and embedding models, with the same retrieval flow as
+manual documents. Access is enforced by role-scoped queries against the public management tables;
+that connection uses a read-only database role and read-only transactions. User policy queries and
+retrieved policy chunks are redacted for common direct identifiers before provider calls.
 
 After configuring an active embedding row in `ai_chat.models`, provision its vector index with
 `uv run python -m app.seeders.embedding_indexes` using a database role permitted to create indexes.
@@ -90,9 +96,17 @@ data-use policy is acceptable for your documents.
 
 `POST /api/v1/chat` and `/api/v1/chat/stream` accept optional `intent` (`help` or `personal`),
 `policy_id`, `revision_id`, and `revision_label` fields. Policy and revision selectors can also be
-mentioned in the message. The selected policy and revision are stored in the conversation for follow-up
-turns. A request without an explicit intent uses a policy-language heuristic to select personal
-retrieval; other requests use published help manuals.
+mentioned in the message. Intent is treated as a routing hint; policy language and selectors always
+pass through policy authorization. Mixed help and policy questions retrieve each source separately
+and answer only the portions supported by that source. Policyholder access is limited to their own
+policies; management and agency staff retain their assigned-policy scopes; super admins retain their
+existing broader access. A full policyholder name in a possessive policy query can select that
+holder's policy, and numeric revision requests match labels such as `Revision 1` or `R1`. Retrieval
+uses a more permissive relevance cutoff
+(`RAG_MIN_SIMILARITY`, default `0.45`) plus full-text matches, then politely redirects when the
+available documents do not support an answer. Greetings and capability questions receive a brief
+in-scope response without requiring a manual match. Prior turns are kept only
+within the same intent and policy/revision scope so policy content is not carried into help answers.
 
 `GET /api/v1/chat/conversations` lists only the authenticated user's conversations. Each item has
 `id`, `title`, `created_at`, and `last_conversed_at` (the newest message timestamp), ordered by
@@ -167,10 +181,11 @@ Content-Type: application/json
 ```
 
 The response contains `conversation_id`, `message`, `content_format` (`markdown`),
-and optional `intent` and `citations`. Assistant messages use Markdown when it
-helps readability, including nested bullet points and numbered steps. With an
-active embedding model, retrieval grounds the response in the selected help or
-policy source. Streaming uses the same request shape at
+and optional `intent` and `citations`. Source details stay in the `citations` array;
+the `message` contains no inline citation markers or source footer. Assistant
+messages use Markdown when it helps readability, including nested bullet points
+and numbered steps. With an active embedding model, retrieval grounds the response
+in the selected help or policy source. Streaming uses the same request shape at
 `POST /api/v1/chat/stream` and returns `text/event-stream` SSE frames with a
 `token` field, followed by `[DONE]`; the initial conversation metadata event
 also includes `content_format: "markdown"`.
