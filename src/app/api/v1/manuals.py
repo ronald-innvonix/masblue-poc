@@ -52,6 +52,15 @@ async def ingest_manual_pdf(
     version: Annotated[str, Form(max_length=20)] = "1.0",
 ) -> StreamingResponse:
     """Upload and index a PDF manual while streaming detailed progress events."""
+    for field_name, value in (
+        ("flow_key", flow_key),
+        ("product_type", product_type),
+        ("title", title),
+        ("version", version),
+    ):
+        if not value.strip():
+            raise AppError("VALIDATION_ERROR", f"{field_name} must not be blank", 422)
+
     pdf_bytes = await file.read(30 * 1024 * 1024 + 1)
 
     async def event_stream() -> AsyncIterator[str]:

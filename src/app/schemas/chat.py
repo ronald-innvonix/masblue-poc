@@ -4,11 +4,13 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class ChatRequest(BaseModel):
     """Input for a single chat turn."""
+
+    model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1, max_length=20_000)
     conversation_id: UUID | None = None
@@ -16,6 +18,22 @@ class ChatRequest(BaseModel):
     policy_id: UUID | None = None
     revision_id: UUID | None = None
     revision_label: str | None = Field(default=None, max_length=100)
+
+    @field_validator("message")
+    @classmethod
+    def message_must_not_be_blank(cls, value: str) -> str:
+        """Reject whitespace-only messages while preserving submitted text."""
+        if not value.strip():
+            raise ValueError("message must not be blank")
+        return value
+
+    @field_validator("revision_label")
+    @classmethod
+    def revision_label_must_not_be_blank(cls, value: str | None) -> str | None:
+        """Reject a supplied revision label that contains only whitespace."""
+        if value is not None and not value.strip():
+            raise ValueError("revision_label must not be blank")
+        return value
 
 
 class ChatResponse(BaseModel):
