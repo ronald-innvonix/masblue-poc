@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from math import exp
 from typing import Any
 from uuid import UUID
 
@@ -40,14 +41,23 @@ class ChunkRepository:
         schema: str,
         embedding_model_id: UUID,
         dimensions: int,
+        distance_metric: str = "cosine",
     ) -> str | None:
         """Build an identifier-safe partial HNSW index for one model dimension."""
         if not schema.replace("_", "").isalnum() or dimensions < 1 or dimensions > 16_000:
             raise ValueError("Invalid schema or embedding dimensions")
+        operator_classes = {
+            "cosine": "cosine",
+            "euclidean": "l2",
+            "inner_product": "ip",
+        }
+        operator_class_suffix = operator_classes.get(distance_metric)
+        if operator_class_suffix is None:
+            raise ValueError("Unsupported embedding distance metric")
         if dimensions > 4000:
             return None
         vector_type = "halfvec" if dimensions > 2000 else "vector"
-        operator_class = "halfvec_cosine_ops" if vector_type == "halfvec" else "vector_cosine_ops"
+        operator_class = f"{vector_type}_{operator_class_suffix}_ops"
         index_name = f"idx_doc_chunk_hnsw_{embedding_model_id.hex}"
         return (
             f'CREATE INDEX IF NOT EXISTS "{index_name}" ON "{schema}"."document_chunk" '
@@ -211,6 +221,7 @@ class ChunkRepository:
         source_id: UUID | None = None,
         query: str,
         limit: int = 8,
+        distance_metric: str = "cosine",
     ) -> list[RetrievedChunk]:
         """Return vector and keyword candidates restricted to the selected tenant."""
         if type(dimensions) is not int or not 1 <= dimensions <= 16_000:
@@ -218,6 +229,14 @@ class ChunkRepository:
         if type(limit) is not int or limit < 1:
             raise ValueError("Retrieval limit must be a positive integer")
         limit = min(limit, 8)
+        distance_operators = {
+            "cosine": "<=>",
+            "euclidean": "<->",
+            "inner_product": "<#>",
+        }
+        distance_operator = distance_operators.get(distance_metric)
+        if distance_operator is None:
+            raise ValueError("Unsupported embedding distance metric")
         vector_type = "halfvec" if dimensions > 2000 else "vector"
         vector_expression = f"embedding::{vector_type}({dimensions})"
         tenant_predicate = "tenant_id IS NULL" if tenant_id is None else "tenant_id = :tenant_id"
@@ -231,7 +250,8 @@ class ChunkRepository:
 
         vector_statement = text(
             f"""SELECT id, source_type, source_id, chunk_text, section_ref, page_number,
-                metadata, {vector_expression} <=> CAST(:embedding AS {vector_type}({dimensions}))
+                metadata, {vector_expression} {distance_operator}
+                CAST(:embedding AS {vector_type}({dimensions}))
                 AS distance FROM document_chunk WHERE {base_predicate}
                 ORDER BY distance ASC LIMIT :limit"""
         ).bindparams(bindparam("embedding", type_=Vector()))
@@ -272,7 +292,14 @@ class ChunkRepository:
                     (0.0, row, None, False),
                 )
                 if source_index == 0:
-                    similarity = 1.0 - float(row["distance"])
+                    distance = float(row["distance"])
+                    if distance_metric == "cosine":
+                        similarity = 1.0 - distance
+                    elif distance_metric == "euclidean":
+                        similarity = 1.0 / (1.0 + max(distance, 0.0))
+                    else:
+                        score = max(-60.0, min(60.0, -distance))
+                        similarity = 1.0 / (1.0 + exp(-score))
                 else:
                     keyword_match = True
                 ranked[chunk_id] = (

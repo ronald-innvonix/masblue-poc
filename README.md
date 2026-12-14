@@ -86,6 +86,11 @@ Dimensions through 2,000 use `vector` HNSW; dimensions 2,001–4,000 use `halfve
 dimensions remain supported with exact vector search. The PostgreSQL pgvector extension must be
 version 0.7.0 or newer for `halfvec`; the app database search path includes both `DB_SCHEMA` and
 `public` so extension types installed in `public` are visible.
+PDF extraction uses sorted PyMuPDF text first and the local, open-source RapidOCR/ONNX Runtime CPU
+engine for image-only or clearly damaged text layers. OCR failures fall back to any native PDF text.
+Policy vector status includes the extraction pipeline version, so policy documents are re-extracted
+and re-embedded on the next authorized query after an extractor upgrade. Re-upload a manual PDF to
+refresh its saved chunks with a newer extraction pipeline.
 `uv run python -m app.seeders.models` prompts for a Gemini API key and activates the configured
 Gemini conversation model plus `gemini-embedding-2` at 3,072 dimensions. Gemini Embedding 2 queries
 and document chunks use Google's recommended retrieval task prefixes. The Gemini Developer API
@@ -144,9 +149,12 @@ table; it does not inspect or alter the Node application's tables. If this
 service later needs read access to existing application tables, give it a
 separate read-only PostgreSQL role and keep those tables out of its migrations.
 
-`user_id` is currently a UUID to match a common existing-app ID type. Confirm
-the Node application's actual user ID type before connecting real data; update
-the model/migration together if it differs.
+Conversation ownership is stored as the canonical UUID string from
+`public.users.id`. Chat requests decrypt the JWT subject, verify that UUID
+against an active, unblocked public user, and use the verified UUID for new
+conversations and history access. Migration `0009_stable_conversation_user_id`
+converts existing encrypted JWT subjects to that stable owner ID and requires
+the issuer's `AES_SECRET_KEY` during the online migration.
 
 ## Tests and quality checks
 
@@ -168,9 +176,9 @@ Bearer token. Configure `JWT_SECRET` for a shared HMAC key, or `JWT_PUBLIC_KEY`
 and `JWT_ALGORITHM` for public-key verification. The management backend encrypts
 the UUID in the JWT `sub` claim with CryptoJS AES, so set `AES_SECRET_KEY` to the
 same value used by that issuer for policy and super-admin authorization. The
-service retains the encrypted subject for conversation ownership and resolves
-the decrypted UUID for public-user lookups. This service validates tokens only;
-it does not issue them.
+chat endpoints resolve the decrypted UUID and verify the public user before
+using it as the conversation owner. This service validates tokens only; it does
+not issue them.
 
 ```http
 POST /api/v1/chat

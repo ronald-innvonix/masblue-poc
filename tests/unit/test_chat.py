@@ -215,7 +215,12 @@ def test_answer_with_unknown_citation_abstains() -> None:
 
 def test_conversation_reply_is_not_forced_to_include_citations() -> None:
     """Let greetings and assistant-scope replies remain natural without RAG citations."""
-    context = RagContext(intent="conversation", prompt_context="", citations=[])
+    context = RagContext(
+        intent="help",
+        prompt_context="",
+        citations=[],
+        conversational=True,
+    )
 
     assert ChatService._format_grounded_answer("Hello! What can I help with?", context) == (
         "Hello! What can I help with?"

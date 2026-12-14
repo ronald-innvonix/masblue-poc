@@ -18,7 +18,13 @@ from app.repositories.manual_document_repo import ManualDocumentRepository
 from app.repositories.policy_repo import SUPER_ADMIN, PolicyRepository
 from app.repositories.vector_status_repo import VectorStatusRepository
 from app.services.embedding_service import EmbeddingService
-from app.utils.document_text import chunks_from_pages, count_tokens, pdf_pages, redact_pii
+from app.utils.document_text import (
+    chunks_from_pages,
+    count_tokens,
+    pdf_extraction_hash,
+    pdf_pages,
+    redact_pii,
+)
 
 MAX_PDF_BYTES = 30 * 1024 * 1024
 
@@ -96,11 +102,11 @@ class ManualIngestionService:
             raise AppError("MANUAL_FILE_TOO_LARGE", "PDF must be 30 MB or smaller", 413)
         if not pdf_bytes.startswith(b"%PDF-"):
             raise AppError("INVALID_MANUAL_PDF", "A valid PDF file is required", 422)
-        pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
+        extraction_hash = pdf_extraction_hash(pdf_bytes)
         existing = await self._manuals.get_by_flow_key(flow_key)
         if (
             existing is not None
-            and existing.content_hash == pdf_hash
+            and existing.content_hash == extraction_hash
             and existing.module_content.get("source_format") == "pdf"
             and not existing.module_content.get("pages")
         ):
@@ -146,7 +152,7 @@ class ManualIngestionService:
             raise AppError("INVALID_MANUAL_PDF", "PDF could not be read", 422) from exc
         if (
             existing is not None
-            and existing.content_hash == pdf_hash
+            and existing.content_hash == extraction_hash
             and existing.module_content.get("source_format") == "pdf"
             and bool(existing.module_content.get("pages"))
         ):
@@ -269,7 +275,7 @@ class ManualIngestionService:
                 }
         if not any(value for _, value in page_text):
             raise AppError("EMPTY_MANUAL_PDF", "PDF contains no readable text or images", 422)
-        content_hash = pdf_hash
+        content_hash = extraction_hash
         module_content = {
             "source_filename": filename[:255],
             "source_format": "pdf",

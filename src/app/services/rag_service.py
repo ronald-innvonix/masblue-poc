@@ -24,15 +24,21 @@ from app.models.conversation import Conversation
 from app.models.public_policy import PublicPolicy
 from app.repositories.chunk_repo import ChunkRepository, RetrievedChunk
 from app.repositories.manual_document_repo import ManualDocumentRepository, ManualDocumentSummary
-from app.repositories.policy_repo import PolicyMetadata, PolicyRepository
+from app.repositories.policy_repo import SUPER_ADMIN, PolicyMetadata, PolicyRepository
 from app.repositories.vector_status_repo import VectorStatusRepository
 from app.services.embedding_service import EmbeddingService
-from app.utils.document_text import chunks_from_pages, count_tokens, pdf_pages, redact_pii
+from app.utils.document_text import (
+    chunks_from_pages,
+    count_tokens,
+    pdf_extraction_hash,
+    pdf_pages,
+    redact_pii,
+)
 
 logger = structlog.get_logger(__name__)
 _PERSONAL_TERMS = re.compile(
     r"\b(my policy|my coverage|my deductible|my declaration|my premium|policy number|"
-    r"policy|coverage|deductible|endorsement|declaration|revision|claim|insured)\b",
+    r"policy|premium|coverage|deductible|endorsement|declaration|revision|claim|insured)\b",
     re.IGNORECASE,
 )
 _HELP_TERMS = re.compile(
@@ -103,6 +109,7 @@ class RagContext:
     fallback: str | None = None
     scope_notice: str | None = None
     redact_values: tuple[str, ...] = ()
+    conversational: bool = False
 
 
 class RagService:
@@ -143,11 +150,17 @@ class RagService:
             "documents that your account is authorized to access."
         )
 
-    def _out_of_scope_reply(self) -> str:
-        """Redirect unsupported questions to the assistant's current supported scope."""
+    def _out_of_scope_reply(self, intent: str = "help") -> str:
+        """Ask for the next useful clue when scoped retrieval has no supporting evidence."""
+        if intent == "personal":
+            return (
+                "I couldn’t find that detail in the policy information I can access. Could you "
+                "share the policyholder’s name, policy ID, or another reference? I can also "
+                "help with a system flow."
+            )
         return (
-            "I’m not able to answer that, but I can help with a policy you’re authorized to "
-            "access or a system flow covered by the help guides. What would you like to know?"
+            "I couldn’t find that in the available help guides yet. Could you share the screen, "
+            "step, or action you mean? I can also look up a policy you’re authorized to access."
         )
 
     async def prepare_context(
@@ -167,10 +180,11 @@ class RagService:
             # Let the chat model answer conversationally; its prompt supplies only the
             # assistant's actual scope and provider setup, never policy excerpts.
             return RagContext(
-                intent="conversation",
+                intent="help",
                 prompt_context="",
                 citations=[],
                 scope_notice=self._capability_summary(),
+                conversational=True,
             )
 
         has_policy_selector = any((policy_id, revision_id, revision_label))
@@ -178,6 +192,8 @@ class RagService:
             has_policy_selector
             or bool(_PERSONAL_TERMS.search(message))
             or bool(_POLICY_CODE.search(message))
+            or bool(_POLICYHOLDER_NAME.search(message))
+            or bool(_requested_metadata_fields(message))
         )
         has_help_intent = bool(_HELP_TERMS.search(message))
 
@@ -194,7 +210,7 @@ class RagService:
             )
         if (
             has_personal_intent
-            or (conversation.policy_context and not has_help_intent and intent_hint != "help")
+            or (conversation.policy_context and not has_help_intent)
             or (intent_hint == "personal" and not has_help_intent)
         ):
             return await self._prepare_policy_context(
@@ -252,6 +268,21 @@ class RagService:
                 notices.append("I could not access matching policy details for that part.")
             else:
                 notices.append("I could not retrieve policy details for that part.")
+        if (
+            not policy_context.prompt_context
+            and policy_context.fallback
+            and any(
+                item.get("source_type") == "policy_database"
+                for item in policy_context.citations
+            )
+        ):
+            policy_context = RagContext(
+                intent="personal",
+                prompt_context=f"[C1] {policy_context.fallback}",
+                citations=policy_context.citations,
+                scope_notice=policy_context.scope_notice,
+                redact_values=policy_context.redact_values,
+            )
 
         help_has_evidence = bool(help_context.citations)
         policy_has_evidence = bool(policy_context.citations)
@@ -274,10 +305,14 @@ class RagService:
 
         if not help_has_evidence and not policy_has_evidence:
             return RagContext(
-                intent="mixed",
+                intent="personal",
                 prompt_context="",
                 citations=[],
-                fallback=(self._out_of_scope_reply()),
+                fallback=(
+                    "I couldn’t find enough detail in the available guides or policy records. "
+                    "Could you share which system flow you mean, or a policyholder name or "
+                    "policy ID so I can check?"
+                ),
                 scope_notice=policy_notice,
                 redact_values=redact_values,
             )
@@ -309,7 +344,7 @@ class RagService:
                 item["citation_id"] = f"C{len(citations) + 1}"
                 citations.append(item)
         return RagContext(
-            intent="mixed",
+            intent="personal",
             prompt_context="\n\n".join(contexts),
             citations=citations,
             scope_notice=policy_notice,
@@ -345,6 +380,23 @@ class RagService:
                 requested_policy_id = UUID(str(context.get("policy_id")))
             except (ValueError, TypeError):
                 requested_policy_id = None
+
+        if (
+            identity.user_type == SUPER_ADMIN
+            and requested_policy_id is None
+            and not code_match
+            and not holder_match
+            and not use_latest
+        ):
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[],
+                fallback=(
+                    "Which policy would you like me to check? A policyholder’s name, policy ID, "
+                    "or another reference will help me find the right record."
+                ),
+            )
 
         policy_code = code_match.group(0) if code_match else None
         if holder_match:
@@ -386,14 +438,21 @@ class RagService:
             if policy_id is not None or code_match is not None or holder_match is not None:
                 conversation.policy_context = {}
                 await self._session.commit()
+            if holder_match:
+                clarification = (
+                    f"I couldn’t find a policy I can access for {holder_match.group(1)}. Could "
+                    "you share the policy ID or another reference?"
+                )
+            else:
+                clarification = (
+                    "I couldn’t find a policy I can access from those details. Could you share "
+                    "the policy ID or the policyholder’s full name?"
+                )
             return RagContext(
                 intent="personal",
                 prompt_context="",
                 citations=[],
-                fallback=(
-                    "I couldn’t find a policy I can access from those details. Could you share "
-                    "the policy ID or another reference, such as the policyholder’s full name?"
-                ),
+                fallback=clarification,
             )
 
         policyholder_identity = await self._policies.get_user_identity(policy.policy_holder_id)
@@ -478,7 +537,7 @@ class RagService:
                 redact_values=(*redact_names, policy.policy_code),
             )
         pdf_bytes = await self._download_document(document.file_path)
-        content_hash = hashlib.sha256(pdf_bytes).hexdigest()
+        content_hash = pdf_extraction_hash(pdf_bytes)
         await self._ensure_policy_vectors(
             document_id=document.id,
             policy=policy,
@@ -496,14 +555,69 @@ class RagService:
             policy_id=policy.id,
             source_id=document.id,
             query=message,
+            distance_metric=self._embedding.distance_metric,
         )
-        return self._format_context(
+        rag_context = self._format_context(
             "personal",
             found,
             policy=policy,
             revision_id=revision.id,
             revision_label=revision.revision_label,
             redact_values=(*redact_names, policy.policy_code),
+        )
+        return self._include_policy_identity(
+            rag_context,
+            policy=policy,
+            revision_id=revision.id,
+            revision_label=revision.revision_label,
+            policyholder_name=(policyholder_identity.names[0] if policyholder_identity else None),
+        )
+
+    @staticmethod
+    def _include_policy_identity(
+        context: RagContext,
+        *,
+        policy: PublicPolicy,
+        revision_id: UUID,
+        revision_label: str | None,
+        policyholder_name: str | None,
+    ) -> RagContext:
+        """Pair retrieved declaration excerpts with the authorized DB selection facts."""
+        if not context.citations or not context.prompt_context:
+            return context
+
+        facts = [f"Policy ID: {policy.policy_code}"]
+        if policyholder_name:
+            facts.insert(0, f"Policyholder: {policyholder_name}")
+        if revision_label:
+            facts.append(f"Revision: {revision_label}")
+
+        def shift_citation(match: re.Match[str]) -> str:
+            return f"[C{int(match.group(1)) + 1}]"
+
+        policy_citation = {
+            "citation_id": "C1",
+            "source_type": "policy_database",
+            "source_id": str(policy.id),
+            "policy_id": str(policy.id),
+            "policy_code": policy.policy_code,
+            "revision_id": str(revision_id),
+            "revision_label": revision_label,
+            "fields": ["policyholder", "policy_id", "revision"],
+        }
+        return RagContext(
+            intent=context.intent,
+            prompt_context=(
+                "[C1] AUTHORIZED POLICY RECORD:\n"
+                + "\n".join(facts)
+                + "\n\n"
+                + re.sub(r"\[C(\d+)\]", shift_citation, context.prompt_context)
+            ),
+            citations=[policy_citation, *context.citations],
+            fallback=context.fallback,
+            scope_notice=context.scope_notice,
+            redact_values=context.redact_values,
+            conversational=context.conversational,
         )
 
     async def _prepare_manual_context(
@@ -528,6 +642,7 @@ class RagService:
                 tenant_id=None,
                 policy_id=None,
                 query=message,
+                distance_metric=self._embedding.distance_metric,
             )
         )
         return self._format_context("help", chunks, redact_values=redact_values)
@@ -822,7 +937,7 @@ class RagService:
                 intent=intent,
                 prompt_context="",
                 citations=[],
-                fallback=(self._out_of_scope_reply()),
+                fallback=self._out_of_scope_reply(intent),
                 redact_values=redact_values,
             )
         citations: list[dict[str, Any]] = []

@@ -16,10 +16,11 @@ from app.api.deps import (
     get_current_user,
     rate_limit_placeholder,
 )
-from app.core.exceptions import AppError
-from app.db.session import get_db
+from app.core.exceptions import AppError, UnauthorizedError
+from app.db.session import get_db, get_public_db
 from app.repositories.conversation_repo import ConversationRepository
 from app.repositories.message_repo import MessageRepository
+from app.repositories.policy_repo import PolicyRepository
 from app.schemas.chat import (
     ChatRequest,
     ChatResponse,
@@ -37,24 +38,54 @@ router = APIRouter(
 )
 
 
+async def get_verified_chat_user(
+    user: Annotated[CurrentUser, Depends(get_current_user)],
+    public_session: Annotated[AsyncSession, Depends(get_public_db)],
+) -> CurrentUser:
+    """Resolve the stable owner UUID and ensure it belongs to an active public user."""
+    try:
+        public_user_id = UUID(user.database_user_id or user.user_id)
+    except ValueError as exc:
+        raise UnauthorizedError from exc
+
+    identity = await PolicyRepository(public_session).get_user_identity(public_user_id)
+    if identity is None:
+        raise UnauthorizedError
+
+    stable_user_id = str(public_user_id)
+    return CurrentUser(
+        user_id=stable_user_id,
+        claims=user.claims,
+        database_user_id=stable_user_id,
+    )
+
+
 @router.get("/conversations", response_model=ConversationsResponse)
 async def get_conversations(
-    user: Annotated[CurrentUser, Depends(get_current_user)],
+    user: Annotated[CurrentUser, Depends(get_verified_chat_user)],
     service: Annotated[ConversationService, Depends(get_conversation_service)],
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    search: Annotated[str | None, Query(max_length=200)] = None,
 ) -> ConversationsResponse:
-    """List the authenticated user's conversations, most recently active first."""
-    return await service.list_for_user(user.user_id)
+    """Return a paginated, searchable list of the authenticated user's conversations."""
+    return await service.list_for_user(
+        user.user_id,
+        page=page,
+        page_size=page_size,
+        search=search.strip() if search and search.strip() else None,
+    )
 
 
 @router.get("/{conversation_id}/messages", response_model=ConversationMessagesResponse)
 async def get_conversation_messages(
     conversation_id: UUID,
-    user: Annotated[CurrentUser, Depends(get_current_user)],
+    user: Annotated[CurrentUser, Depends(get_verified_chat_user)],
     session: Annotated[AsyncSession, Depends(get_db)],
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> ConversationMessagesResponse:
-    """Return an authenticated user's conversation messages in chronological pages."""
+    """Return an authenticated user's newest message page in chronological order."""
     conversation = await ConversationRepository(session).get_for_user(
         conversation_id,
         user.user_id,
@@ -79,7 +110,7 @@ async def get_conversation_messages(
 @router.post("", response_model=ChatResponse)
 async def chat(
     payload: ChatRequest,
-    user: Annotated[CurrentUser, Depends(get_current_user)],
+    user: Annotated[CurrentUser, Depends(get_verified_chat_user)],
     service: Annotated[ChatService, Depends(get_chat_service)],
 ) -> ChatResponse:
     """Return an assistant reply for an authenticated request."""
@@ -104,7 +135,7 @@ async def chat(
 async def stream_chat(
     request: Request,
     payload: ChatRequest,
-    user: Annotated[CurrentUser, Depends(get_current_user)],
+    user: Annotated[CurrentUser, Depends(get_verified_chat_user)],
     service: Annotated[ChatService, Depends(get_chat_service)],
 ) -> StreamingResponse:
     """Stream assistant tokens using the browser-compatible SSE format."""
@@ -126,16 +157,16 @@ async def stream_chat(
                     event["content_format"] = "markdown"
                 yield f"data: {json.dumps(event)}\n\n"
         except AppError as exc:
-            cause_types: list[str] = []
-            cause: BaseException | None = exc
-            seen: set[int] = set()
-            while cause is not None and id(cause) not in seen:
-                cause_types.append(type(cause).__name__)
-                seen.add(id(cause))
-                cause = cause.__cause__ or cause.__context__
+            unexpected_cause_types: list[str] = []
+            unexpected_cause: BaseException | None = exc
+            unexpected_seen: set[int] = set()
+            while unexpected_cause is not None and id(unexpected_cause) not in unexpected_seen:
+                unexpected_cause_types.append(type(unexpected_cause).__name__)
+                unexpected_seen.add(id(unexpected_cause))
+                unexpected_cause = unexpected_cause.__cause__ or unexpected_cause.__context__
             reason = (
                 "provider_rate_limit"
-                if "RateLimitError" in cause_types
+                if "RateLimitError" in unexpected_cause_types
                 else exc.code.lower()
             )
             error_payload = {
@@ -144,7 +175,7 @@ async def stream_chat(
                     "message": exc.message,
                     "reason": reason,
                     "error_type": type(exc).__name__,
-                    "cause_types": cause_types,
+                    "cause_types": unexpected_cause_types,
                     "request_id": request_id,
                 }
             }

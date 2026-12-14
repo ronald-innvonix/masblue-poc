@@ -38,6 +38,7 @@ class EmbeddingService:
         self.model_name = model.model_name
         self.provider = model.provider
         self.dimensions = model.dimensions
+        self.distance_metric = model.distance_metric or "cosine"
         self._gemini_embedding_2 = (
             provider_name == "gemini" and model.model_name == "gemini-embedding-2"
         )

@@ -23,6 +23,8 @@ dependencies = [
     "pymupdf>=2.2",
     "python-multipart>=0.0.34",
     "tiktoken>=0.14.0",
+    "rapidocr>=3.10,<4",
+    "onnxruntime>=1.20,<2",
 ]
 
 [dependency-groups]

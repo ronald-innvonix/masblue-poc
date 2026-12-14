@@ -21,6 +21,7 @@ if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
     raise ValueError("DB_SCHEMA must be a simple lowercase PostgreSQL identifier")
 config.set_main_option("sqlalchemy.url", settings.database_url)
 config.attributes["db_schema"] = schema
+config.attributes["aes_secret_key"] = settings.aes_secret_key
 target_metadata = Base.metadata
 
 

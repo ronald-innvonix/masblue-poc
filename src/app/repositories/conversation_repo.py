@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import Conversation
@@ -30,21 +30,50 @@ class ConversationRepository:
     async def list_for_user(
         self,
         user_id: str,
-    ) -> list[tuple[Conversation, datetime | None]]:
-        """List owned conversations with their latest message timestamps first."""
+        *,
+        offset: int,
+        limit: int,
+        search: str | None = None,
+    ) -> tuple[list[tuple[Conversation, datetime | None]], int]:
+        """Return one page of owned conversations, searched and ordered by activity."""
         last_conversed_at = func.max(Message.created_at).label("last_conversed_at")
+        filters = [Conversation.user_id == user_id]
+        if search:
+            escaped_search = search.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            pattern = f"%{escaped_search}%"
+            matching_messages = (
+                select(1)
+                .select_from(Message)
+                .where(
+                    Message.conversation_id == Conversation.id,
+                    Message.content.ilike(pattern, escape="!"),
+                )
+                .correlate(Conversation)
+                .exists()
+            )
+            filters.append(
+                or_(
+                    Conversation.title.ilike(pattern, escape="!"),
+                    matching_messages,
+                )
+            )
         result = await self._session.execute(
             select(Conversation, last_conversed_at)
             .outerjoin(Message, Message.conversation_id == Conversation.id)
-            .where(Conversation.user_id == user_id)
+            .where(*filters)
             .group_by(Conversation.id)
             .order_by(
                 last_conversed_at.desc().nullslast(),
                 Conversation.created_at.desc(),
                 Conversation.id,
             )
+            .offset(offset)
+            .limit(limit)
         )
-        return [(row[0], row[1]) for row in result.all()]
+        count_result = await self._session.execute(
+            select(func.count()).select_from(Conversation).where(*filters)
+        )
+        return [(row[0], row[1]) for row in result.all()], int(count_result.scalar_one())
 
     async def add(self, conversation: Conversation) -> Conversation:
         """Add a conversation to the current transaction."""

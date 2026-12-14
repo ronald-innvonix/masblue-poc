@@ -1,14 +1,42 @@
 """Extract and chunk text from manual and policy PDF documents."""
 
+import hashlib
 import re
 from collections.abc import Iterable
-from typing import Any, cast
+from functools import lru_cache
+from io import BytesIO
+from typing import Any, Protocol, cast
 
+import numpy as np
 import pymupdf
 import tiktoken
+from PIL import Image
 
 _TOKENIZER = tiktoken.get_encoding("cl100k_base")
 _PDF_LIBRARY: Any = cast(Any, pymupdf)
+PDF_EXTRACTION_VERSION = "rapidocr-v1"
+
+
+def pdf_extraction_hash(pdf_bytes: bytes) -> str:
+    """Fingerprint source bytes together with extraction logic for safe reindexing."""
+    return hashlib.sha256(f"{PDF_EXTRACTION_VERSION}:".encode("ascii") + pdf_bytes).hexdigest()
+
+
+class _OcrOutput(Protocol):
+    txts: list[str] | None
+    boxes: Any
+
+
+class _OcrEngine(Protocol):
+    def __call__(self, image: Any) -> _OcrOutput: ...
+
+
+@lru_cache(maxsize=1)
+def _get_ocr_engine() -> _OcrEngine:
+    """Create one local CPU OCR engine lazily, only when a page needs OCR."""
+    from rapidocr import RapidOCR
+
+    return cast(_OcrEngine, RapidOCR())
 
 
 def pdf_pages(
@@ -16,11 +44,25 @@ def pdf_pages(
     *,
     include_images: bool = True,
 ) -> list[tuple[int, str, list[bytes]]]:
-    """Extract page text and optionally embedded image bytes from a PDF payload."""
+    """Extract page text, OCR weak pages, and optionally retain embedded image bytes.
+
+    Native PDF text remains authoritative when it is substantial and readable. OCR is
+    a local fallback for image-only pages and pages whose text layer is clearly poor.
+    """
     pages: list[tuple[int, str, list[bytes]]] = []
     try:
         with _PDF_LIBRARY.open(stream=pdf_bytes, filetype="pdf") as document:
             for page_index, page in enumerate(document, start=1):
+                text = page.get_text("text", sort=True).strip()
+                if _needs_ocr(text):
+                    try:
+                        ocr_text = _ocr_page(page)
+                    except Exception:
+                        # OCR is an enhancement; a broken model must not make a PDF
+                        # with a usable native text layer unavailable.
+                        ocr_text = ""
+                    if _prefer_ocr_text(text, ocr_text):
+                        text = ocr_text
                 images = []
                 if include_images:
                     for item in page.get_images():
@@ -28,10 +70,63 @@ def pdf_pages(
                         if image.n > 4:
                             image = _PDF_LIBRARY.Pixmap(_PDF_LIBRARY.csRGB, image)
                         images.append(image.tobytes("png"))
-                pages.append((page_index, page.get_text("text").strip(), images))
+                pages.append((page_index, text, images))
     except (RuntimeError, ValueError) as exc:
         raise ValueError("PDF could not be read") from exc
     return pages
+
+
+def _text_quality(value: str) -> tuple[int, float]:
+    """Rank extracted text by readable characters, then useful character ratio."""
+    compact = re.sub(r"\s+", "", value)
+    if not compact:
+        return (0, 0.0)
+    readable = sum(character.isalnum() for character in compact)
+    return readable, readable / len(compact)
+
+
+def _needs_ocr(value: str) -> bool:
+    """Detect missing, very short, or visibly corrupted PDF text layers."""
+    readable, ratio = _text_quality(value)
+    return (
+        readable < 45
+        or ratio < 0.45
+        or "\ufffd" in value
+        or bool(re.search(r"[\ue000-\uf8ff]", value))
+    )
+
+
+def _prefer_ocr_text(native_text: str, ocr_text: str) -> bool:
+    """Use OCR only when it returns enough text with a clear quality improvement."""
+    native_readable, native_ratio = _text_quality(native_text)
+    ocr_readable, ocr_ratio = _text_quality(ocr_text)
+    if ocr_readable < 20:
+        return False
+    return (
+        native_readable == 0
+        or (native_readable < 45 and ocr_readable > native_readable)
+        or (ocr_readable >= native_readable and ocr_ratio >= native_ratio)
+        or (ocr_ratio >= native_ratio + 0.12 and ocr_readable >= native_readable * 0.5)
+    )
+
+
+def _ocr_page(page: Any) -> str:
+    """Render one weak page and return RapidOCR text in visual reading order."""
+    pixmap = page.get_pixmap(matrix=_PDF_LIBRARY.Matrix(2, 2), alpha=False)
+    with Image.open(BytesIO(pixmap.tobytes("png"))) as image:
+        result = _get_ocr_engine()(np.asarray(image.convert("RGB")))
+    texts = result.txts or []
+    boxes = result.boxes
+    if boxes is None:
+        return "\n".join(text.strip() for text in texts if text.strip())
+    rows = []
+    for box, text in zip(boxes, texts, strict=False):
+        if not text.strip():
+            continue
+        coordinates = np.asarray(box)
+        rows.append((float(coordinates[:, 1].min()), float(coordinates[:, 0].min()), text.strip()))
+    rows.sort(key=lambda row: (row[0], row[1]))
+    return "\n".join(text for _, _, text in rows)
 
 
 def chunks_from_pages(

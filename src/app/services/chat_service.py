@@ -56,7 +56,9 @@ class ChatService:
         conversation_id: UUID | None,
     ) -> tuple[Conversation, list[Message]]:
         """Load or create the owned conversation and persist the incoming user turn."""
-        user_id = user.user_id
+        # The JWT subject may be CryptoJS-encrypted and changes across logins.
+        # Use its stable public users.id value for durable conversation ownership.
+        user_id = user.database_user_id or user.user_id
         if conversation_id is None:
             conversation = await self._conversations.add(
                 Conversation(user_id=user_id, title="New conversation"),
@@ -125,9 +127,6 @@ class ChatService:
         if intent == "personal":
             title = "Policy question"
             usage = TokenUsage()
-        elif intent == "mixed":
-            title = "Policy and help question"
-            usage = TokenUsage()
         else:
             title, usage = await self._generate_conversation_title(query, redact_values)
         conversation.title = title
@@ -171,7 +170,7 @@ class ChatService:
         messages: list[ChatMessage] = []
         if self._system_prompt:
             system_prompt = self._system_prompt
-            if context is not None and context.intent == "conversation":
+            if context is not None and context.conversational:
                 system_prompt += (
                     " Respond naturally and warmly to greetings, thanks, and brief small talk. "
                     "For questions about what you can do, use only the capability note below. "
@@ -435,7 +434,7 @@ class ChatService:
                 continue
 
             same_scope = item.intent == context.intent
-            if same_scope and context.intent in {"personal", "mixed"}:
+            if same_scope and context.intent == "personal":
                 item_policy_scope = next(
                     (
                         (citation.get("policy_id"), citation.get("revision_id"))
@@ -458,7 +457,7 @@ class ChatService:
         """Validate any model citation markers, then keep citations out of answer text."""
         if context is None:
             return answer
-        if context.intent == "conversation":
+        if context.conversational:
             return answer.strip()
         if not context.citations:
             return context.fallback or (

@@ -83,7 +83,8 @@ async def test_greetings_and_capability_questions_get_a_friendly_reply(
         revision_label=None,
     )
 
-    assert context.intent == "conversation"
+    assert context.intent == "help"
+    assert context.conversational is True
     assert context.fallback is None
     assert context.scope_notice is not None
     assert "system flows" in context.scope_notice
@@ -96,8 +97,7 @@ def test_unsupported_query_gets_a_kind_in_scope_redirect() -> None:
 
     reply = service._out_of_scope_reply()
 
-    assert "I’m not able to answer that" in reply
-    assert "system flow" in reply
+    assert "Could you share the screen, step, or action" in reply
     assert "policy" in reply
 
 
@@ -486,13 +486,10 @@ async def test_policy_followup_reuses_saved_conversation_selection(
     monkeypatch.setattr(RagService, "_prepare_policy_context", prepare_policy_context)
 
     await service.prepare_context(
-        message=(
-            "give me the policy id, effective dates and revision version with current state "
-            "for this policy"
-        ),
+        message="how much is it?",
         conversation=conversation,
         user_id="user-1",
-        intent_hint=None,
+        intent_hint="help",
         policy_id=None,
         revision_id=None,
         revision_label=None,
@@ -500,6 +497,28 @@ async def test_policy_followup_reuses_saved_conversation_selection(
 
     assert len(calls) == 1
     assert calls[0]["conversation"] is conversation
+
+
+async def test_generic_premium_question_without_policy_scope_asks_for_a_reference() -> None:
+    """Do not guess a super-admin policy when a generic policy query has no selector."""
+    service = object.__new__(RagService)
+    service._policies = _NoMatchingPolicy()
+    service._session = _CommitCounter()
+    conversation = Conversation(user_id="user-1", policy_context={})
+
+    context = await service.prepare_context(
+        message="what is the premium?",
+        conversation=conversation,
+        user_id=str(uuid4()),
+        intent_hint="help",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.intent == "personal"
+    assert context.fallback is not None
+    assert "Which policy would you like me to check?" in context.fallback
 
 
 async def test_complete_policy_metadata_answer_skips_document_embedding() -> None:
@@ -536,6 +555,32 @@ async def test_complete_policy_metadata_answer_skips_document_embedding() -> Non
     )
     assert context.citations[0]["source_type"] == "policy_database"
     assert service._session.commits == 1
+
+
+async def test_named_holder_premium_question_routes_to_database_lookup() -> None:
+    """A named insured and premium field must select the authorized policy path."""
+    service = object.__new__(RagService)
+    service._policies = _CompletePolicyMetadata(
+        policy_id=uuid4(),
+        holder_id=uuid4(),
+        revision_id=uuid4(),
+        holder_name="Jacob Duckett",
+    )
+    service._session = _CommitCounter()
+    conversation = Conversation(user_id="user-1", policy_context={})
+
+    context = await service.prepare_context(
+        message="what is the total premium of jacob duckett",
+        conversation=conversation,
+        user_id=str(uuid4()),
+        intent_hint="help",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.fallback == "Total Property Premium: $7,970.00"
+    assert context.citations[0]["source_type"] == "policy_database"
 
 
 async def test_failed_explicit_policy_selection_clears_old_scope_and_prompts_helpfully() -> None:
@@ -578,7 +623,15 @@ class _NoMatchingPolicy:
 class _CompletePolicyMetadata:
     """Supply one authorized policy and complete fields without external services."""
 
-    def __init__(self, *, policy_id: UUID, holder_id: UUID, revision_id: UUID) -> None:
+    def __init__(
+        self,
+        *,
+        policy_id: UUID,
+        holder_id: UUID,
+        revision_id: UUID,
+        holder_name: str = "Sarah Johnson",
+    ) -> None:
+        self.holder_name = holder_name
         self.policy = SimpleNamespace(
             id=policy_id,
             policy_code="P-10-2026-4",
@@ -602,7 +655,7 @@ class _CompletePolicyMetadata:
         return PublicUserIdentity(user_type="1", names=())
 
     async def find_policyholders_by_name(self, full_name: str) -> list[Any]:
-        assert full_name.casefold() == "sarah johnson"
+        assert full_name.casefold() == self.holder_name.casefold()
         return [SimpleNamespace(id=self.policy.policy_holder_id)]
 
     async def get_allowed_policy(self, **kwargs: Any) -> Any:

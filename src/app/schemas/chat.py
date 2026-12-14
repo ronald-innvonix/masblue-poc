@@ -62,7 +62,7 @@ class MessageItem(BaseModel):
 
 
 class ConversationMessagesResponse(BaseModel):
-    """Paginated conversation history in chronological order."""
+    """A newest-first page of conversation history, chronological within each page."""
 
     conversation_id: UUID
     page: int
@@ -81,6 +81,9 @@ class ConversationListItem(BaseModel):
 
 
 class ConversationsResponse(BaseModel):
-    """List of conversations owned by the authenticated user."""
+    """A searchable, paginated list of conversations owned by the authenticated user."""
 
+    page: int
+    page_size: int
+    total: int
     conversations: list[ConversationListItem]

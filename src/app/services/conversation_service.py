@@ -11,10 +11,25 @@ class ConversationService:
         """Store the repository used for conversation reads."""
         self._conversations = conversations
 
-    async def list_for_user(self, user_id: str) -> ConversationsResponse:
-        """Return owned conversations with their latest message timestamps."""
-        rows = await self._conversations.list_for_user(user_id)
+    async def list_for_user(
+        self,
+        user_id: str,
+        *,
+        page: int,
+        page_size: int,
+        search: str | None,
+    ) -> ConversationsResponse:
+        """Return one owned conversation page filtered by title or message text."""
+        rows, total = await self._conversations.list_for_user(
+            user_id,
+            offset=(page - 1) * page_size,
+            limit=page_size,
+            search=search,
+        )
         return ConversationsResponse(
+            page=page,
+            page_size=page_size,
+            total=total,
             conversations=[
                 ConversationListItem(
                     id=conversation.id,

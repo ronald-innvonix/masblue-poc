@@ -158,6 +158,25 @@ def _validation_detail(error: dict[str, object]) -> dict[str, str]:
         message = f"{field} must be an object"
     elif error_type == "string_type":
         message = f"{field} must be a string"
+    elif error_type == "url_parsing":
+        message = f"{field} must be a valid HTTP or HTTPS URL"
+    elif error_type == "literal_error" and field == "provider":
+        message = "provider must be either 'openai' or 'gemini'"
+    elif error_type == "literal_error" and field == "type":
+        message = "type must be either 'embedding' or 'conversation'"
+    elif error_type == "literal_error" and field == "distance_metric":
+        message = "distance_metric must be 'cosine', 'euclidean', or 'inner_product'"
+    elif error_type == "value_error" and field in {
+        "provider",
+        "type",
+        "model",
+        "dimensions",
+        "distance_metric",
+        "api_key",
+        "base_url",
+    }:
+        raw_message = str(error.get("msg", f"{field} is invalid"))
+        message = raw_message.removeprefix("Value error, ")
     elif error_type == "value_error" and field in {
         "message",
         "revision_label",
