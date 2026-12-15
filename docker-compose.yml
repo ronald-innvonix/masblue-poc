@@ -1,54 +1,51 @@
-# Local development stack only; production secrets and database access belong in
-# the deployment platform's secret manager.
 services:
-  postgres:
-    image: postgres:16.8
-    environment:
-      POSTGRES_DB: ai_chat
-      POSTGRES_USER: ${POSTGRES_USER:-ai_chat}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only}
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d ai_chat"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
   app:
     build: .
+    env_file:
+      - .env
     environment:
       APP_ENV: ${APP_ENV:-development}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      DB_HOST: postgres
+
+      DB_HOST: host.docker.internal
       DB_PORT: 5432
-      DB_NAME: ai_chat
-      DB_USERNAME: ${POSTGRES_USER:-ai_chat}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only}
+      DB_NAME: masblue_db_dev
+      DB_USERNAME: masblue_user_dev
+      DB_PASSWORD: 6YPnJ&0MDQk}nY
       DATABASE_URL: ""
-      DB_SCHEMA: ${DB_SCHEMA:-ai_chat}
+      DB_SCHEMA: ai_chat
+      DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5.0}
       PUBLIC_DATABASE_URL: ${PUBLIC_DATABASE_URL:-}
-      STORAGE_BASE_URL: ${STORAGE_BASE_URL:-}
-      JWT_SECRET: ${JWT_SECRET:-local-dev-only-change-me}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_chat}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only}
+
+      JWT_SECRET: masBlue!2025@Secure-Token~v3rY8Str0ng
       JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
       JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
-      LLM_PROVIDER: ${LLM_PROVIDER:-stub}
-      LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-stub}
-      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
-      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
+      AES_SECRET_KEY: ${AES_SECRET_KEY:-}
+
+      STORAGE_BASE_URL: ${STORAGE_BASE_URL:-}
       MANUAL_PARTIAL_VECTOR_RETENTION_DAYS: ${MANUAL_PARTIAL_VECTOR_RETENTION_DAYS:-30}
       MANUAL_EXTRACTED_TEXT_RETENTION_DAYS: ${MANUAL_EXTRACTED_TEXT_RETENTION_DAYS:-90}
       MANUAL_RETENTION_CLEANUP_INTERVAL_HOURS: ${MANUAL_RETENTION_CLEANUP_INTERVAL_HOURS:-24}
-    ports:
-      - "8000:8000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"]
+      RAG_MIN_SIMILARITY: ${RAG_MIN_SIMILARITY:-0.45}
 
-volumes:
-  postgres_data:
+      LLM_PROVIDER: ${LLM_PROVIDER:-stub}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-stub}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.0}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      INTENT_LLM_PROVIDER: ${INTENT_LLM_PROVIDER:-}
+      INTENT_LLM_BASE_URL: ${INTENT_LLM_BASE_URL:-}
+      INTENT_LLM_API_KEY: ${INTENT_LLM_API_KEY:-}
+      INTENT_LLM_MODEL: ${INTENT_LLM_MODEL:-}
+      INTENT_LLM_TEMPERATURE: ${INTENT_LLM_TEMPERATURE:-0.0}
+      INTENT_LLM_MAX_TOKENS: ${INTENT_LLM_MAX_TOKENS:-}
+      INTENT_LLM_TIMEOUT_SECONDS: ${INTENT_LLM_TIMEOUT_SECONDS:-}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
+    ports:
+      - "3083:3083"
+    command: ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 3083 --reload"]
