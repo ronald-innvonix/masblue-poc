@@ -1,6 +1,7 @@
 """Request and response models for super-admin manual ingestion."""
 
-from typing import Any
+from datetime import datetime
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -31,3 +32,42 @@ class ManualIngestResponse(BaseModel):
 
     document_id: UUID
     status: str
+
+
+ManualIndexStatus = Literal[
+    "not_indexed",
+    "processing",
+    "ready",
+    "failed",
+    "partial_images",
+]
+
+
+class ManualDocumentListItem(BaseModel):
+    """Summarize manual metadata and current vectorization status."""
+
+    id: UUID
+    flow_key: str
+    product_type: str
+    title: str
+    version: str
+    token_count: int | None
+    status: ManualIndexStatus
+    created_at: datetime
+
+
+class ManualDocumentListResponse(BaseModel):
+    """Return one page of manual summaries and its pagination details."""
+
+    items: list[ManualDocumentListItem]
+    page: int
+    page_size: int
+    total: int
+
+
+class ManualDocumentDetailResponse(ManualDocumentListItem):
+    """Return manual metadata and active-model vectorization details."""
+
+    chunk_count: int
+    vectorized_at: datetime | None
+    last_progress_at: datetime | None

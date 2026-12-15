@@ -27,6 +27,7 @@ from app.services.conversation_service import ConversationService
 from app.services.embedding_service import EmbeddingService
 from app.services.health_service import HealthService
 from app.services.manual_ingestion_service import ManualIngestionService
+from app.services.manual_query_service import ManualQueryService
 from app.services.rag_service import RagService
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -234,6 +235,17 @@ async def get_manual_ingestion_service(
         embedding=EmbeddingService(embedding_model),
         vision_provider=resolved.provider,
         vision_config=resolved.config,
+    )
+
+
+async def get_manual_query_service(
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> ManualQueryService:
+    """Construct the read-only manual administration query service."""
+    return ManualQueryService(
+        manuals=ManualDocumentRepository(session),
+        models=ModelRepository(session),
+        statuses=VectorStatusRepository(session),
     )
 
 

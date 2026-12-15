@@ -141,6 +141,13 @@ Once a document is ready with the active embedding model, rows for superseded ma
 are removed; the active model's chunks remain as the source for a later rebuild. Cleanup runs every
 `MANUAL_RETENTION_CLEANUP_INTERVAL_HOURS` (24 by default) and uses a database advisory lock to avoid
 duplicate work across app instances.
+
+Super admins can browse manuals with `GET /api/v1/manuals?page=1&page_size=20`. Optional `search`
+matches flow key, product type, or title; `version` and `status` apply exact filters. Status is
+reported for the active embedding model and is one of `not_indexed`, `processing`, `ready`, `failed`,
+or `partial_images`. List items include the document ID, flow key, product type, title, version, token
+count, status, and creation time. `GET /api/v1/manuals/{document_id}` returns the same metadata plus
+chunk count, vectorized time, and last progress time for the active embedding model.
 Policy RAG reads declarations from `public.policy_documents`
 only when the file is non-deleted, a declaration file, and visible to the policyholder; document
 generation status is not used as a filter.

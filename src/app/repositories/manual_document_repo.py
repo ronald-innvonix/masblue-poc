@@ -1,12 +1,14 @@
 """Persist authored help-manual modules and their extracted document content."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.document_vector_status import DocumentVectorStatus
 from app.models.manual_document import ManualDocument
 
 
@@ -19,6 +21,23 @@ class ManualDocumentSummary:
     title: str
     content_hash: str
     source_format: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ManualDocumentAdminRecord:
+    """Expose manual metadata and active-model indexing state to administrators."""
+
+    id: UUID
+    flow_key: str
+    product_type: str
+    title: str
+    version: str
+    token_count: int | None
+    status: str
+    created_at: datetime
+    chunk_count: int
+    vectorized_at: datetime | None
+    last_progress_at: datetime | None
 
 
 class ManualDocumentRepository:
@@ -41,6 +60,98 @@ class ManualDocumentRepository:
             select(ManualDocument).where(ManualDocument.id == document_id)
         )
         return result.scalar_one_or_none()
+
+    async def list_for_admin(
+        self,
+        *,
+        page: int,
+        page_size: int,
+        search: str | None,
+        version: str | None,
+        status: str | None,
+        embedding_model_id: UUID | None,
+    ) -> tuple[list[ManualDocumentAdminRecord], int]:
+        """Return a filtered page of manuals with status for the active embedding model."""
+        join_condition = and_(
+            DocumentVectorStatus.source_type == "manual_document",
+            DocumentVectorStatus.source_id == ManualDocument.id,
+            DocumentVectorStatus.embedding_model_id == embedding_model_id,
+        )
+        image_analysis_status = ManualDocument.module_content[
+            "image_analysis_status"
+        ].as_string()
+        status_column = case(
+            (
+                and_(
+                    DocumentVectorStatus.status == "ready",
+                    image_analysis_status == "partial_images",
+                ),
+                "partial_images",
+            ),
+            else_=func.coalesce(DocumentVectorStatus.status, literal("not_indexed")),
+        )
+        predicates = []
+        if search:
+            escaped = search.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            term = f"%{escaped}%"
+            predicates.append(
+                or_(
+                    ManualDocument.flow_key.ilike(term, escape="!"),
+                    ManualDocument.product_type.ilike(term, escape="!"),
+                    ManualDocument.title.ilike(term, escape="!"),
+                )
+            )
+        if version:
+            predicates.append(ManualDocument.version == version)
+        if status == "not_indexed":
+            predicates.append(DocumentVectorStatus.id.is_(None))
+        elif status == "partial_images":
+            predicates.append(
+                and_(
+                    DocumentVectorStatus.status == "ready",
+                    image_analysis_status == "partial_images",
+                )
+            )
+        elif status:
+            predicates.append(DocumentVectorStatus.status == status)
+
+        count_query = (
+            select(func.count(ManualDocument.id))
+            .select_from(ManualDocument)
+            .outerjoin(DocumentVectorStatus, join_condition)
+        )
+        query = (
+            select(
+                ManualDocument.id,
+                ManualDocument.flow_key,
+                ManualDocument.product_type,
+                ManualDocument.title,
+                ManualDocument.version,
+                ManualDocument.token_count,
+                status_column.label("status"),
+                ManualDocument.created_at,
+                func.coalesce(DocumentVectorStatus.chunk_count, 0).label("chunk_count"),
+                DocumentVectorStatus.vectorized_at,
+                DocumentVectorStatus.last_progress_at,
+            )
+            .select_from(ManualDocument)
+            .outerjoin(DocumentVectorStatus, join_condition)
+        )
+        if predicates:
+            count_query = count_query.where(*predicates)
+            query = query.where(*predicates)
+
+        total = int((await self._session.execute(count_query)).scalar_one())
+        result = await self._session.execute(
+            query.order_by(ManualDocument.created_at.desc(), ManualDocument.id)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        records = [
+            ManualDocumentAdminRecord(**row)
+            for row in result.mappings().all()
+        ]
+        return records, total
 
     async def release_pdf_page_text(self, document_id: UUID) -> None:
         """Drop the duplicate PDF extraction after vectors are complete."""
