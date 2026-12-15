@@ -3,21 +3,24 @@ services:
     image: ronaldinnvonix/masblue-poc:latest
     build: .
     restart: unless-stopped
+    # On this Linux server, share the host network so DB_HOST=localhost reaches
+    # the same PostgreSQL instance used by `uv run` outside Docker.
+    network_mode: host
     env_file:
       - .env
     environment:
       APP_ENV: ${APP_ENV:-production}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
-      DB_HOST: ${DB_HOST:-host.docker.internal}
-      DB_PORT: ${DB_PORT:-5432}
+      DB_HOST: ${DB_HOST}
+      DB_PORT: ${DB_PORT}
       DB_NAME: ${DB_NAME}
       DB_USERNAME: ${DB_USERNAME}
       DB_PASSWORD: ${DB_PASSWORD}
-      DATABASE_URL: ${DATABASE_URL:-}
+      DATABASE_URL: ""
       DB_SCHEMA: ${DB_SCHEMA:-ai_chat}
       DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5.0}
-      PUBLIC_DATABASE_URL: ${PUBLIC_DATABASE_URL:-}
+      # PUBLIC_DATABASE_URL: ${PUBLIC_DATABASE_URL:-}
       POSTGRES_USER: ${POSTGRES_USER:-ai_chat}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only}
 
@@ -48,11 +51,5 @@ services:
       INTENT_LLM_MAX_TOKENS: ${INTENT_LLM_MAX_TOKENS:-}
       INTENT_LLM_TIMEOUT_SECONDS: ${INTENT_LLM_TIMEOUT_SECONDS:-}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-60}
-
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-    ports:
-      - "3083:3083"
 
     command: ["sh", "-c", "alembic upgrade head && gunicorn app.main:app --bind 0.0.0.0:3083 --workers 2 --worker-class uvicorn.workers.UvicornWorker --access-logfile - --error-logfile -"]
