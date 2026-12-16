@@ -6,13 +6,21 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.api.deps import get_chat_service
-from app.llm.base import TokenUsage
+from app.llm.base import ModelConfig, TokenUsage
 from app.models.message import Message
+from app.schemas.chat import ChatRequest
 from app.schemas.common import CurrentUser
-from app.services.chat_service import DEFAULT_CHAT_SYSTEM_PROMPT, ChatService
+from app.services.chat_service import (
+    DEFAULT_CHAT_SYSTEM_PROMPT,
+    INPUT_LIMIT_REPLY,
+    RESPONSE_LIMIT_REPLY,
+    ChatService,
+)
 from app.services.rag_service import RagContext
+from app.utils.document_text import count_tokens
 
 
 class _StubChatService:
@@ -76,6 +84,13 @@ def test_chat_requires_bearer_token(client: TestClient) -> None:
     assert response.json()["error"]["code"] == "UNAUTHORIZED"
 
 
+@pytest.mark.parametrize("removed_field", ["intent", "policy_id"])
+def test_chat_request_rejects_caller_supplied_routing_fields(removed_field: str) -> None:
+    """Require intent and policy selection to come from classification and chat memory."""
+    with pytest.raises(ValidationError):
+        ChatRequest.model_validate({"message": "What is the premium?", removed_field: "personal"})
+
+
 def test_chat_stream_returns_server_sent_events(
     client: TestClient,
     auth_headers: dict[str, str],
@@ -100,6 +115,31 @@ def test_default_prompt_requests_readable_markdown() -> None:
     """Verify the assistant prompt asks for nested, readable Markdown formatting."""
     assert "Use Markdown when it improves readability" in DEFAULT_CHAT_SYSTEM_PROMPT
     assert "Nest related sub-points under their parent item" in DEFAULT_CHAT_SYSTEM_PROMPT
+
+
+def test_token_limits_reject_long_input_and_clamp_generated_output() -> None:
+    """Check incoming and assembled prompt budgets and bound provider output tokens."""
+    service = object.__new__(ChatService)
+    service._max_input_tokens = 2
+    service._max_output_tokens = 128
+    service._model_config = ModelConfig(model="test-model", max_tokens=512)
+
+    assert service._input_exceeds_limit("a very long question")
+    assert not service._response_exceeds_limit(RESPONSE_LIMIT_REPLY)
+    assert service._bounded_response_config().max_tokens == 128
+    assert "shorter, more specific query" in INPUT_LIMIT_REPLY
+    assert count_tokens(RESPONSE_LIMIT_REPLY) < 64
+    service._max_output_tokens = 1
+    assert service._response_exceeds_limit("A response that is much too long")
+
+
+def test_response_token_limit_respects_a_smaller_model_configured_cap() -> None:
+    """Keep a provider's lower configured generation cap when it is below the chat cap."""
+    service = object.__new__(ChatService)
+    service._max_output_tokens = 2_048
+    service._model_config = ModelConfig(model="test-model", max_tokens=512)
+
+    assert service._bounded_response_config().max_tokens == 512
 
 
 def test_help_prompt_history_excludes_personal_policy_turns() -> None:
@@ -235,3 +275,47 @@ def test_usage_from_title_and_answer_calls_is_combined() -> None:
     )
 
     assert combined == TokenUsage(input_tokens=55, output_tokens=12)
+
+
+async def test_classifier_receives_recent_user_context_and_saves_usage() -> None:
+    """Use prior user turns to classify a policy follow-up and retain classifier tokens."""
+    from app.llm.base import GenerationResult
+
+    class _Classifier:
+        async def generate_with_usage(self, messages: Any, config: Any) -> GenerationResult:
+            _ = config
+            prompt = "\n".join(item.content for item in messages).lower()
+            assert "what about that?" in prompt
+            assert "prior assistant intent: personal" in prompt
+            assert "an authorized policy is selected: true" in prompt
+            return GenerationResult("personal", TokenUsage(input_tokens=21, output_tokens=1))
+
+    service = object.__new__(ChatService)
+    service._intent_provider = _Classifier()
+    service._intent_config = object()
+    service._max_input_tokens = 12_000
+    conversation = type("ConversationStub", (), {
+        "policy_context": {"policy_id": str(uuid4()), "revision_id": str(uuid4())}
+    })()
+    history = [
+        Message(role="user", content="What is my policy premium?"),
+        Message(role="assistant", content="Your premium is $100.", intent="personal"),
+        Message(role="user", content="What about that?"),
+    ]
+
+    intent, usage = await service._classify_intent("What about that?", history, conversation)
+
+    assert intent == "personal"
+    assert usage == TokenUsage(input_tokens=21, output_tokens=1)
+
+
+async def test_classifier_does_not_send_prompt_over_configured_input_limit() -> None:
+    """Stop before the classifier provider when its complete prompt exceeds the cap."""
+    service = object.__new__(ChatService)
+    service._max_input_tokens = 1
+    conversation = type("ConversationStub", (), {"policy_context": {}})()
+
+    intent, usage = await service._classify_intent("Help", [], conversation)
+
+    assert intent == "__input_limit__"
+    assert usage is None

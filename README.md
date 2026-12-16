@@ -99,19 +99,27 @@ data-use policy is acceptable for your documents.
 
 ## RAG endpoints
 
-`POST /api/v1/chat` and `/api/v1/chat/stream` accept optional `intent` (`help` or `personal`),
-`policy_id`, `revision_id`, and `revision_label` fields. Policy and revision selectors can also be
-mentioned in the message. Intent is treated as a routing hint; policy language and selectors always
-pass through policy authorization. Mixed help and policy questions retrieve each source separately
+`POST /api/v1/chat` and `/api/v1/chat/stream` classify each message as help, personal, both,
+conversational, or other before retrieval. The request body does not accept caller-supplied `intent`
+or `policy_id`; intent is derived from the message and recent user turns. Optional `revision_id` and
+`revision_label` selectors remain available, and policy selectors can also be mentioned in the
+message. Classification only routes retrieval; policy language and selectors always pass through
+policy authorization. Mixed help and policy questions retrieve each source separately
 and answer only the portions supported by that source. Policyholder access is limited to their own
 policies; management and agency staff retain their assigned-policy scopes; super admins retain their
 existing broader access. A full policyholder name in a possessive policy query can select that
 holder's policy, and numeric revision requests match labels such as `Revision 1` or `R1`. Retrieval
 uses a more permissive relevance cutoff
 (`RAG_MIN_SIMILARITY`, default `0.45`) plus full-text matches, then politely redirects when the
-available documents do not support an answer. Greetings and capability questions receive a brief
-in-scope response without requiring a manual match. Prior turns are kept only
-within the same intent and policy/revision scope so policy content is not carried into help answers.
+available documents do not support an answer. Greetings, brief social exchanges, and unrelated
+questions receive a polite acknowledgment and redirect to supported help or policy topics.
+Classifier usage is saved separately from answer/title usage and included in token analytics. The
+selected policy and revision are stored in conversation context, and scoped prior turns let short
+follow-ups reuse that selection without carrying policy answers into help responses.
+Chat input is limited to `CHAT_MAX_INPUT_TOKENS` (default `12000`, including the assembled prompt),
+and generated answers are limited to `CHAT_MAX_OUTPUT_TOKENS` (default `2048`). Oversized requests
+receive a friendly prompt to try a shorter, more specific query; generation is capped and oversized
+provider answers are replaced with a shorter message.
 
 `GET /api/v1/chat/conversations` lists only the authenticated user's conversations. Each item has
 `id`, `title`, `created_at`, and `last_conversed_at` (the newest message timestamp), ordered by

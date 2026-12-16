@@ -33,8 +33,16 @@ class ChatAnalyticsService:
 
         token_totals = await self._session.execute(
             select(
-                func.coalesce(func.sum(Message.input_tokens), 0),
-                func.coalesce(func.sum(Message.output_tokens), 0),
+                func.coalesce(
+                    func.coalesce(func.sum(Message.input_tokens), 0)
+                    + func.coalesce(func.sum(Message.classification_input_tokens), 0),
+                    0,
+                ),
+                func.coalesce(
+                    func.coalesce(func.sum(Message.output_tokens), 0)
+                    + func.coalesce(func.sum(Message.classification_output_tokens), 0),
+                    0,
+                ),
             ).where(Message.role == "assistant")
         )
         input_tokens, output_tokens = token_totals.one()

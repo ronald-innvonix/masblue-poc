@@ -124,6 +124,7 @@ async def get_chat_service(
     """Use the active conversation model when configured, otherwise use env settings."""
     model = await ModelRepository(session).get_active_by_type(EmbeddingModelType.CONVERSATION)
     model_id = model.id if model is not None else None
+    intent_resolved = get_intent_llm(settings)
     if model is None:
         resolved = get_chat_llm(settings)
     else:
@@ -176,6 +177,10 @@ async def get_chat_service(
         ConversationRepository(session),
         MessageRepository(session),
         rag=rag_service,
+        intent_provider=intent_resolved.provider,
+        intent_config=intent_resolved.config,
+        max_input_tokens=settings.chat_max_input_tokens,
+        max_output_tokens=settings.chat_max_output_tokens,
     )
 
 

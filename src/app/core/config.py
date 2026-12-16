@@ -2,10 +2,9 @@
 
 from functools import lru_cache
 
-from sqlalchemy.engine import URL
-
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
@@ -32,6 +31,8 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_max_tokens: int | None = Field(default=None, gt=0)
     llm_timeout_seconds: float = Field(default=30.0, gt=0)
+    chat_max_input_tokens: int = Field(default=12_000, gt=0)
+    chat_max_output_tokens: int = Field(default=2_048, ge=64)
     intent_llm_provider: str | None = None
     intent_llm_base_url: str | None = None
     intent_llm_api_key: str | None = None

@@ -499,6 +499,24 @@ async def test_policy_followup_reuses_saved_conversation_selection(
     assert calls[0]["conversation"] is conversation
 
 
+async def test_other_intent_gets_polite_scope_redirect_without_retrieval() -> None:
+    """Keep unrelated requests conversational and direct users to supported topics."""
+    service = object.__new__(RagService)
+    context = await service.prepare_context(
+        message="Tell me a joke",
+        conversation=Conversation(user_id="user-1", policy_context={}),
+        user_id="user-1",
+        intent_hint="other",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.conversational is True
+    assert context.fallback is None
+    assert context.scope_notice is not None
+
+
 async def test_generic_premium_question_without_policy_scope_asks_for_a_reference() -> None:
     """Do not guess a super-admin policy when a generic policy query has no selector."""
     service = object.__new__(RagService)

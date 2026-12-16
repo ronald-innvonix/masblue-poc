@@ -118,8 +118,6 @@ async def chat(
         payload.message,
         user,
         payload.conversation_id,
-        intent=payload.intent,
-        policy_id=payload.policy_id,
         revision_id=payload.revision_id,
         revision_label=payload.revision_label,
     )
@@ -148,8 +146,6 @@ async def stream_chat(
                 payload.message,
                 user,
                 payload.conversation_id,
-                intent=payload.intent,
-                policy_id=payload.policy_id,
                 revision_id=payload.revision_id,
                 revision_label=payload.revision_label,
             ):

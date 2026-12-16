@@ -14,8 +14,6 @@ class ChatRequest(BaseModel):
 
     message: str = Field(min_length=1, max_length=20_000)
     conversation_id: UUID | None = None
-    intent: str | None = Field(default=None, pattern=r"^(help|personal)$")
-    policy_id: UUID | None = None
     revision_id: UUID | None = None
     revision_label: str | None = Field(default=None, max_length=100)
 
@@ -58,6 +56,8 @@ class MessageItem(BaseModel):
     intent: str | None
     input_tokens: int | None
     output_tokens: int | None
+    classification_input_tokens: int | None
+    classification_output_tokens: int | None
     created_at: datetime
 
 

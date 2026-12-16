@@ -176,7 +176,7 @@ class RagService:
     ) -> RagContext:
         """Resolve the turn intent, enforce source scope, and return grounded evidence."""
         greeting = _GREETING_QUERY.fullmatch(message)
-        if greeting or _CAPABILITY_QUERY.search(message):
+        if greeting:
             # Let the chat model answer conversationally; its prompt supplies only the
             # assistant's actual scope and provider setup, never policy excerpts.
             return RagContext(
@@ -197,9 +197,21 @@ class RagService:
         )
         has_help_intent = bool(_HELP_TERMS.search(message))
 
-        # The request's intent field is only a hint. Policy language and selectors always
-        # activate the policy authorization path, so a caller cannot force a help-only route.
-        if has_personal_intent and has_help_intent:
+        if not has_personal_intent and (
+            _CAPABILITY_QUERY.search(message)
+            or (not has_help_intent and intent_hint in {"conversational", "other"})
+        ):
+            return RagContext(
+                intent="help",
+                prompt_context="",
+                citations=[],
+                scope_notice=self._capability_summary(),
+                conversational=True,
+            )
+
+        # Classification routes retrieval; policy language and selectors still force the
+        # authorized policy path, so a classifier result cannot bypass policy checks.
+        if intent_hint == "both" or (has_personal_intent and has_help_intent):
             return await self._prepare_mixed_context(
                 message=message,
                 conversation=conversation,

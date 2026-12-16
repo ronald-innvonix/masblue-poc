@@ -155,7 +155,7 @@ class LLMFactory:
         config = ModelConfig(
             model=model,
             temperature=settings.intent_llm_temperature,
-            max_tokens=settings.intent_llm_max_tokens,
+            max_tokens=settings.intent_llm_max_tokens or 16,
             timeout_seconds=timeout_seconds,
         )
         provider = cls._build_provider(

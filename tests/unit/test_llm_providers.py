@@ -335,7 +335,11 @@ def test_chat_and_stream_endpoints_use_resolved_provider(
         )
         assert chat_resp.status_code == 200
         assert chat_resp.json()["message"] == "Live provider reply"
-        assert fake_provider.seen_config == ModelConfig(model="grok-2", temperature=0.0)
+        assert fake_provider.seen_config == ModelConfig(
+            model="grok-2",
+            temperature=0.0,
+            max_tokens=2048,
+        )
         assert fake_provider.seen_messages[-1] == ChatMessage(
             role="user",
             content="Explain my deductible",
