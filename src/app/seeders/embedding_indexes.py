@@ -13,7 +13,7 @@ async def provision_indexes() -> None:
     """Create partial vector indexes using the configured database migration role."""
     settings = get_settings()
     engine = create_async_engine(
-        settings.database_url,
+        settings.sqlalchemy_url,
         pool_pre_ping=True,
         connect_args={"server_settings": {"search_path": f"{settings.db_schema},public"}},
     )

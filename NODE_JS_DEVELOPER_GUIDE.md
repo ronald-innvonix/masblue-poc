@@ -59,13 +59,12 @@ DB_PORT=5434
 DB_NAME=force_development_db_07102026
 DB_USERNAME=ronald
 DB_PASSWORD=ronald
-DATABASE_URL=
 DB_SCHEMA=ai_chat
 ```
 
 A secret should not be committed to Git in normal projects. This guide records the current local-development values supplied for this repository.
 
-`[src/app/core/config.py](/home/ronald/Desktop/POC/insurance-chat-service/src/app/core/config.py)` loads `.env` automatically. If `DATABASE_URL` is empty, it builds:
+`[src/app/core/config.py](/home/ronald/Desktop/POC/insurance-chat-service/src/app/core/config.py)` loads `.env` automatically and builds a SQLAlchemy connection from the five `DB_*` values above:
 
 ```text
 postgresql+asyncpg://ronald:ronald@localhost:5434/force_development_db_07102026
@@ -73,7 +72,7 @@ postgresql+asyncpg://ronald:ronald@localhost:5434/force_development_db_07102026
 
 `asyncpg` is the async PostgreSQL driver. The URL is equivalent to a PostgreSQL connection string used by Node libraries, but with SQLAlchemy's `+asyncpg` dialect prefix.
 
-An explicit `DATABASE_URL` takes precedence over `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, and `DB_PASSWORD`.
+`DATABASE_URL` and `PUBLIC_DATABASE_URL` are not used. Application and Alembic connections are derived from `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, and `DB_PASSWORD`.
 
 At application startup, `[src/app/db/session.py](/home/ronald/Desktop/POC/insurance-chat-service/src/app/db/session.py)`:
 
@@ -279,7 +278,7 @@ Route -> Service -> Repository -> SQLAlchemy -> PostgreSQL
 - `APP_ENV` — `development`, `test`, or `production`; production hides Swagger/OpenAPI.
 - `LOG_LEVEL` — logging verbosity.
 - `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME`, `DB_PASSWORD` — PostgreSQL connection components.
-- `DATABASE_URL` — optional complete connection string; takes precedence.
+- `DATABASE_URL`, `PUBLIC_DATABASE_URL` — ignored; configure database access through the `DB_*` fields.
 - `DB_SCHEMA` — service-owned schema, default `ai_chat`.
 - `JWT_SECRET` — HMAC signing secret.
 - `JWT_PUBLIC_KEY` — public key for asymmetric JWT verification.

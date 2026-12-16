@@ -34,16 +34,14 @@ async def initialize_database() -> None:
     if _engine is not None:
         return
     settings = get_settings()
-    if settings.app_env.lower() == "production" and not settings.public_database_url:
-        raise RuntimeError("PUBLIC_DATABASE_URL is required in production")
     _engine = create_async_engine(
-        settings.database_url,
+        settings.sqlalchemy_url,
         pool_pre_ping=True,
         connect_args={"server_settings": {"search_path": f"{settings.db_schema},public"}},
     )
     _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
     _public_engine = create_async_engine(
-        settings.public_database_url or settings.database_url,
+        settings.sqlalchemy_url,
         pool_pre_ping=True,
         connect_args={
             "server_settings": {
@@ -82,7 +80,6 @@ async def get_public_db() -> AsyncIterator[AsyncSession]:
     if _public_session_factory is None:
         raise RuntimeError("Public database is not initialized; application lifespan is not active")
     async with _public_session_factory() as session:
-        # Enforce read-only behavior at the transaction level even when local development
-        # falls back to DATABASE_URL. Production should still use a least-privilege DB role.
+        # Enforce read-only behavior at the transaction level for public-schema access.
         await session.execute(text("SET TRANSACTION READ ONLY"))
         yield session

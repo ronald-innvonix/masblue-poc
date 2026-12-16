@@ -22,7 +22,8 @@ if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema):
 # Alembic's Config uses ConfigParser interpolation, where '%' starts an
 # interpolation token. Escape URL percent-encoding here; ConfigParser restores
 # the original URL when the engine reads the option.
-config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+database_url = settings.sqlalchemy_url.render_as_string(hide_password=False)
+config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 config.attributes["db_schema"] = schema
 config.attributes["aes_secret_key"] = settings.aes_secret_key
 target_metadata = Base.metadata
@@ -31,7 +32,7 @@ target_metadata = Base.metadata
 def run_migrations_offline() -> None:
     """Run migrations without a live connection using the configured schema."""
     context.configure(
-        url=settings.database_url,
+        url=database_url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},

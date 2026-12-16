@@ -43,7 +43,7 @@ async def test_db_session() -> AsyncIterator[AsyncSession]:
     """Provide an isolated async DB session for tests that exercise persistence."""
     settings = get_settings()
     engine = create_async_engine(
-        settings.database_url,
+        settings.sqlalchemy_url,
         connect_args={"server_settings": {"search_path": settings.db_schema}},
     )
     factory = async_sessionmaker(engine, expire_on_commit=False)

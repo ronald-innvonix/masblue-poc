@@ -1,7 +1,8 @@
 """Environment-backed application settings."""
 
 from functools import lru_cache
-from urllib.parse import quote
+
+from sqlalchemy.engine import URL
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,8 +18,6 @@ class Settings(BaseSettings):
     db_name: str = "ai_chat"
     db_username: str | None = None
     db_password: str | None = None
-    database_url: str = ""
-    public_database_url: str = ""
     db_schema: str = Field(default="ai_chat", pattern=r"^[a-z][a-z0-9_]{0,62}$")
     storage_base_url: str = ""
     jwt_secret: str | None = None
@@ -55,24 +54,26 @@ class Settings(BaseSettings):
     )
 
     @model_validator(mode="after")
-    def build_database_url(self) -> "Settings":
-        """Build DATABASE_URL from DB_* fields unless it is explicitly configured."""
+    def validate_retention_periods(self) -> "Settings":
+        """Validate related retention settings."""
         if self.manual_extracted_text_retention_days < self.manual_partial_vector_retention_days:
             raise ValueError(
                 "MANUAL_EXTRACTED_TEXT_RETENTION_DAYS must be at least "
                 "MANUAL_PARTIAL_VECTOR_RETENTION_DAYS"
             )
-        if self.database_url:
-            return self
-
-        username = quote(self.db_username or "", safe="")
-        password = quote(self.db_password or "", safe="")
-        credentials = f"{username}:{password}" if username or password else ""
-        authority = f"{credentials}@" if credentials else ""
-        self.database_url = (
-            f"postgresql+asyncpg://{authority}{self.db_host}:{self.db_port}/{self.db_name}"
-        )
         return self
+
+    @property
+    def sqlalchemy_url(self) -> URL:
+        """Build a SQLAlchemy URL only from the discrete DB_* settings."""
+        return URL.create(
+            drivername="postgresql+asyncpg",
+            username=self.db_username,
+            password=self.db_password,
+            host=self.db_host,
+            port=self.db_port,
+            database=self.db_name,
+        )
 
     @field_validator("cors_origins")
     @classmethod

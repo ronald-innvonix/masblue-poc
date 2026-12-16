@@ -68,7 +68,7 @@ async def seed_models() -> None:
         {**_GEMINI_EMBEDDING_MODEL, "api_key": api_key},
     )
     engine = create_async_engine(
-        settings.database_url,
+        settings.sqlalchemy_url,
         pool_pre_ping=True,
         connect_args={"server_settings": {"search_path": settings.db_schema}},
     )

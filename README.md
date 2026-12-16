@@ -69,12 +69,12 @@ uv run alembic revision --autogenerate -m "describe change"
 Alembic creates and manages only the configured `DB_SCHEMA` (default `ai_chat`).
 `STORAGE_BASE_URL` is the trusted origin used to resolve relative policy document paths from the
 management database.
-`PUBLIC_DATABASE_URL` should point to the same database with a read-only role granted `SELECT` on
+The application builds its SQLAlchemy connection from `DB_HOST`, `DB_PORT`, `DB_NAME`,
+`DB_USERNAME`, and `DB_PASSWORD`; `DATABASE_URL` and `PUBLIC_DATABASE_URL` are not used. The
+public-schema session uses those same connection settings and runs read-only transactions, so the
+configured database role should have only the permissions it needs, including `SELECT` access to
 `public.users`, `public.policies`, `public.policy_revisions`, `public.policy_documents`,
-`public.agency_staffs`, and `public.agency_policyholders`. In local development it falls back to
-`DATABASE_URL` when unset; public-schema sessions are still forced into read-only transactions.
-Production requires an explicit `PUBLIC_DATABASE_URL` so the app cannot silently use its AI-schema
-database credentials for management data.
+`public.agency_staffs`, and `public.agency_policyholders`.
 Policy retrieval uses the configured chat and embedding models, with the same retrieval flow as
 manual documents. Access is enforced by role-scoped queries against the public management tables;
 that connection uses a read-only database role and read-only transactions. User policy queries and
