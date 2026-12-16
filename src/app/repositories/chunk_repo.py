@@ -219,6 +219,7 @@ class ChunkRepository:
         tenant_id: UUID | None,
         policy_id: UUID | None,
         source_id: UUID | None = None,
+        source_ids: Sequence[UUID] | None = None,
         query: str,
         limit: int = 8,
         distance_metric: str = "cosine",
@@ -229,6 +230,8 @@ class ChunkRepository:
         if type(limit) is not int or limit < 1:
             raise ValueError("Retrieval limit must be a positive integer")
         limit = min(limit, 8)
+        if source_ids is not None and not source_ids:
+            return []
         distance_operators = {
             "cosine": "<=>",
             "euclidean": "<->",
@@ -245,6 +248,8 @@ class ChunkRepository:
             base_predicate += " AND policy_id = :policy_id AND source_type = 'policy_document'"
             if source_id is not None:
                 base_predicate += " AND source_id = :source_id"
+            if source_ids is not None:
+                base_predicate += " AND source_id IN :source_ids"
         else:
             base_predicate += " AND source_type = 'manual_document'"
 
@@ -255,6 +260,10 @@ class ChunkRepository:
                 AS distance FROM document_chunk WHERE {base_predicate}
                 ORDER BY distance ASC LIMIT :limit"""
         ).bindparams(bindparam("embedding", type_=Vector()))
+        if source_ids is not None:
+            vector_statement = vector_statement.bindparams(
+                bindparam("source_ids", expanding=True)
+            )
         params: dict[str, Any] = {
             "embedding": embedding,
             "embedding_model_id": embedding_model_id,
@@ -265,6 +274,8 @@ class ChunkRepository:
             params["policy_id"] = policy_id
             if source_id is not None:
                 params["source_id"] = source_id
+            if source_ids is not None:
+                params["source_ids"] = list(source_ids)
         vector_result = await self._session.execute(vector_statement, params)
 
         keyword_statement = text(
@@ -276,6 +287,10 @@ class ChunkRepository:
             + " AND to_tsvector('english', chunk_text) @@ "
             "websearch_to_tsquery('english', :query) ORDER BY rank DESC LIMIT :limit"
         )
+        if source_ids is not None:
+            keyword_statement = keyword_statement.bindparams(
+                bindparam("source_ids", expanding=True)
+            )
         keyword_result = await self._session.execute(
             keyword_statement,
             {**params, "query": query},

@@ -10,7 +10,7 @@ from anthropic import APIConnectionError as AnthropicConnectionError
 from fastapi.testclient import TestClient
 from openai import APIConnectionError as OpenAIConnectionError
 
-from app.api.deps import get_chat_llm
+from app.api.deps import _resolve_intent_model, get_chat_llm
 from app.core.config import Settings
 from app.core.exceptions import LLMProviderError, ServiceConfigurationError
 from app.llm import (
@@ -216,6 +216,23 @@ def test_factory_resolves_supported_providers() -> None:
         ),
         OpenAICompatibleProvider,
     )
+
+
+def test_intent_classifier_defaults_to_active_chat_provider() -> None:
+    """Use the active chat model for intent classification unless explicitly overridden."""
+    provider = StubProvider()
+    chat_model = ResolvedLLM(
+        provider=provider,
+        config=ModelConfig(model="active-chat-model", max_tokens=2048),
+        provider_name="openai_compatible",
+    )
+    settings = Settings(_env_file=None, intent_llm_temperature=0.0)
+
+    intent_model = _resolve_intent_model(settings, chat_model)
+
+    assert intent_model.provider is provider
+    assert intent_model.config.model == "active-chat-model"
+    assert intent_model.config.max_tokens == 16
 
 
 def test_factory_rejects_missing_credentials_or_unknown_provider() -> None:

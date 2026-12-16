@@ -12,7 +12,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.exceptions import AppError
 from app.models.conversation import Conversation
-from app.repositories.chunk_repo import ChunkRepository
+from app.models.message import Message
+from app.repositories.chunk_repo import ChunkRepository, RetrievedChunk
 from app.repositories.policy_repo import PolicyMetadata, PolicyRepository, PublicUserIdentity
 from app.services.manual_ingestion_service import ManualIngestionService
 from app.services.rag_service import (
@@ -20,6 +21,7 @@ from app.services.rag_service import (
     _POLICY_CODE,
     _POLICYHOLDER_NAME,
     _REVISION_LABEL,
+    RagContext,
     RagService,
     _format_policy_metadata,
     _requested_metadata_fields,
@@ -376,6 +378,118 @@ def test_name_and_revision_phrases_are_parsed_without_using_policy_term_years() 
     assert code_match.group(0) == "P-10-2026-3"
 
 
+def test_bare_r_revision_label_is_recognized() -> None:
+    """Allow concise references such as 'R1 quotation' to select that revision."""
+    match = _REVISION_LABEL.search("summarize the R1 quotation")
+
+    assert match is not None
+    assert next(group for group in match.groups() if group) == "R1"
+
+
+async def test_policy_document_search_can_be_limited_to_visible_related_files() -> None:
+    """Constrain policy chunk search to the authorized revision document IDs."""
+    session = _FakeSession()
+    repository = ChunkRepository(session)  # type: ignore[arg-type]
+    document_ids = [uuid4(), uuid4()]
+
+    await repository.search(
+        embedding=[0.1, 0.2],
+        dimensions=2,
+        embedding_model_id=uuid4(),
+        tenant_id=uuid4(),
+        policy_id=uuid4(),
+        source_ids=document_ids,
+        query="R1 quotation",
+    )
+
+    assert len(session.statements) == 2
+    for statement, parameters in session.statements:
+        assert "source_id IN" in statement
+        assert parameters["source_ids"] == document_ids
+
+
+def test_policy_chunks_preserve_their_related_document_labels() -> None:
+    """Expose quotation or questionnaire labels with retrieved document passages."""
+    service = object.__new__(RagService)
+    service._settings = SimpleNamespace(rag_min_similarity=0.6)
+    policy_id = uuid4()
+    revision_id = uuid4()
+    policy = SimpleNamespace(id=policy_id, policy_code="P-09-2026-20")
+    chunk = RetrievedChunk(
+        chunk_id=uuid4(),
+        source_type="policy_document",
+        source_id=uuid4(),
+        chunk_text="Quoted property coverage and estimated receipts.",
+        section_ref=None,
+        page_number=1,
+        metadata={"doc_code": "quotation", "document_name": "R1 Quotation.pdf"},
+        semantic_similarity=0.91,
+    )
+
+    context = service._format_context(
+        "personal",
+        [chunk],
+        policy=policy,
+        revision_id=revision_id,
+        revision_label="R1",
+    )
+
+    assert "quotation — R1 Quotation.pdf" in context.prompt_context
+    assert context.citations[0]["doc_code"] == "quotation"
+    assert context.citations[0]["document_name"] == "R1 Quotation.pdf"
+
+
+def test_retrieval_query_uses_recent_question_from_same_policy_revision() -> None:
+    """Resolve short policy follow-ups against their prior user question, within scope."""
+    policy_id = str(uuid4())
+    revision_id = str(uuid4())
+    history = [
+        Message(role="user", content="Summarize the R1 quotation"),
+        Message(
+            role="assistant",
+            content="The quotation covers property risks.",
+            intent="personal",
+            citations=[{"policy_id": policy_id, "revision_id": revision_id}],
+        ),
+        Message(role="user", content="Give me the Quote ID for that revision"),
+    ]
+
+    query = RagService._contextual_retrieval_query(
+        "Give me the Quote ID for that revision",
+        history,
+        intent="personal",
+        policy_id=UUID(policy_id),
+        revision_id=UUID(revision_id),
+    )
+
+    assert "Summarize the R1 quotation" in query
+    assert "Quote ID" in query
+
+
+def test_retrieval_query_does_not_borrow_from_a_different_policy() -> None:
+    """Prevent follow-up retrieval from picking another policy's prior topic."""
+    history = [
+        Message(role="user", content="Summarize Sarah's policy quotation"),
+        Message(
+            role="assistant",
+            content="Sarah's quotation summary.",
+            intent="personal",
+            citations=[{"policy_id": str(uuid4()), "revision_id": str(uuid4())}],
+        ),
+        Message(role="user", content="Give me the Quote ID for that revision"),
+    ]
+
+    query = RagService._contextual_retrieval_query(
+        "Give me the Quote ID for that revision",
+        history,
+        intent="personal",
+        policy_id=uuid4(),
+        revision_id=uuid4(),
+    )
+
+    assert query == "Give me the Quote ID for that revision"
+
+
 def test_policyholder_name_parses_of_phrase_and_declaration_descriptor() -> None:
     """Do not absorb document wording into the insured's name or reuse prior context."""
     message = "give me only Total Property Premium of will smith amended declaration policy."
@@ -384,6 +498,24 @@ def test_policyholder_name_parses_of_phrase_and_declaration_descriptor() -> None
 
     assert holder_match is not None
     assert holder_match.group(1).lower() == "will smith"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "give me policy details",
+        "give me policy type",
+        "Could you show me the policy details?",
+        "What are the policy details?",
+        "Can you tell me more about the selected policy?",
+        "Now give me the policy summary",
+        "give me Quote ID for the above revision r1 for which you gave details",
+        "give me Quote ID for revision R1",
+    ],
+)
+def test_policyholder_matcher_does_not_treat_imperatives_as_names(message: str) -> None:
+    """Keep generic follow-ups from being mistaken for a new policyholder selector."""
+    assert _POLICYHOLDER_NAME.search(message) is None
 
 
 def test_current_status_does_not_mean_select_a_different_latest_policy() -> None:
@@ -421,6 +553,17 @@ def test_policy_metadata_questions_are_recognized_without_embedding_fallback() -
     )
     assert _requested_metadata_fields(premium_message) == ("total_property_premium",)
     assert _requested_metadata_fields("What is the policy status and why?") == ()
+
+
+def test_policy_type_and_available_fields_parse_as_a_partial_metadata_request() -> None:
+    """Recognize supported record fields while allowing policy type to be unavailable."""
+    message = "give me the policy type, id effective dates as well as revision version"
+
+    assert _requested_metadata_fields(message) == (
+        "policy_id",
+        "effective_dates",
+        "revision",
+    )
 
 
 def test_policy_metadata_answer_uses_only_complete_requested_database_fields() -> None:
@@ -465,8 +608,20 @@ def test_policy_metadata_answer_uses_only_complete_requested_database_fields() -
     assert incomplete is None
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "how much is it?",
+        "give me policy details",
+        "Could you show me the policy details?",
+        "What are the policy details?",
+        "Can you tell me more about the selected policy?",
+        "Now give me the policy summary",
+    ],
+)
 async def test_policy_followup_reuses_saved_conversation_selection(
     monkeypatch: pytest.MonkeyPatch,
+    message: str,
 ) -> None:
     """Route an underspecified policy follow-up through the saved authorized scope."""
     service = object.__new__(RagService)
@@ -486,7 +641,7 @@ async def test_policy_followup_reuses_saved_conversation_selection(
     monkeypatch.setattr(RagService, "_prepare_policy_context", prepare_policy_context)
 
     await service.prepare_context(
-        message="how much is it?",
+        message=message,
         conversation=conversation,
         user_id="user-1",
         intent_hint="help",
@@ -506,11 +661,22 @@ async def test_other_intent_gets_polite_scope_redirect_without_retrieval() -> No
         message="Tell me a joke",
         conversation=Conversation(user_id="user-1", policy_context={}),
         user_id="user-1",
-        intent_hint="other",
+        # Even a misclassified help label must not send an obvious joke request to RAG.
+        intent_hint="help",
         policy_id=None,
         revision_id=None,
         revision_label=None,
     )
+
+    assert context.conversational is True
+    assert context.fallback is None
+    assert context.scope_notice is not None
+
+
+async def test_empty_help_retrieval_uses_polite_generated_reply_path() -> None:
+    """Avoid a blunt fixed no-result reply when no help chunk supports the request."""
+    service = object.__new__(RagService)
+    context = service._format_context("help", [])
 
     assert context.conversational is True
     assert context.fallback is None
@@ -575,6 +741,74 @@ async def test_complete_policy_metadata_answer_skips_document_embedding() -> Non
     assert service._session.commits == 1
 
 
+def test_policy_document_context_includes_structured_dates_and_premium() -> None:
+    """Keep SQL-backed policy facts available alongside declaration excerpts."""
+    policy_id = uuid4()
+    holder_id = uuid4()
+    revision_id = uuid4()
+    repository = _CompletePolicyMetadata(
+        policy_id=policy_id,
+        holder_id=holder_id,
+        revision_id=revision_id,
+    )
+    service = object.__new__(RagService)
+    context = service._include_policy_identity(
+        RagContext(
+            intent="personal",
+            prompt_context="[C1] Declaration excerpt about covered property.",
+            citations=[{"citation_id": "C1", "source_type": "policy_document"}],
+        ),
+        policy=repository.policy,
+        revision_id=revision_id,
+        revision_label="R1",
+        policyholder_name="Sarah Johnson",
+        metadata=repository.metadata,
+    )
+
+    assert "Effective dates: 10/06/2026 – 10/06/2027" in context.prompt_context
+    assert "Total property premium: $7,970.00" in context.prompt_context
+    assert "[C2] Declaration excerpt about covered property." in context.prompt_context
+    assert context.citations[0]["fields"] == [
+        "policyholder",
+        "policy_id",
+        "revision",
+        "effective_dates",
+        "total_property_premium",
+        "current_state",
+    ]
+
+
+def test_policy_record_context_can_answer_when_declaration_is_missing() -> None:
+    """Use available authorized record fields if no visible declaration is available."""
+    policy_id = uuid4()
+    holder_id = uuid4()
+    revision_id = uuid4()
+    repository = _CompletePolicyMetadata(
+        policy_id=policy_id,
+        holder_id=holder_id,
+        revision_id=revision_id,
+    )
+    service = object.__new__(RagService)
+    context = service._include_policy_identity(
+        RagContext(
+            intent="personal",
+            prompt_context="",
+            citations=[],
+            fallback="I could not find a visible declaration.",
+        ),
+        policy=repository.policy,
+        revision_id=revision_id,
+        revision_label="R1",
+        policyholder_name="Sarah Johnson",
+        metadata=repository.metadata,
+    )
+
+    assert context.fallback is None
+    assert context.citations[0]["citation_id"] == "C1"
+    assert "Effective dates: 10/06/2026 – 10/06/2027" in context.prompt_context
+    assert "Total property premium: $7,970.00" in context.prompt_context
+
+
 async def test_named_holder_premium_question_routes_to_database_lookup() -> None:
     """A named insured and premium field must select the authorized policy path."""
     service = object.__new__(RagService)
@@ -599,6 +833,172 @@ async def test_named_holder_premium_question_routes_to_database_lookup() -> None
 
     assert context.fallback == "Total Property Premium: $7,970.00"
     assert context.citations[0]["source_type"] == "policy_database"
+
+
+async def test_r1_quotation_question_selects_revision_and_searches_related_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use the requested revision and search every visible file attached to it."""
+    policy_id = uuid4()
+    holder_id = uuid4()
+    r1_id = uuid4()
+    r3_id = uuid4()
+    policies = _CompletePolicyMetadata(
+        policy_id=policy_id,
+        holder_id=holder_id,
+        revision_id=r1_id,
+        holder_name="Will Smith",
+    )
+    quotation = SimpleNamespace(
+        id=uuid4(),
+        name="R1 Quotation.pdf",
+        doc_code="quotation",
+        file_path="policies/r1-quotation.pdf",
+    )
+    questionnaire = SimpleNamespace(
+        id=uuid4(),
+        name="R1 Questionnaire.pdf",
+        doc_code="questionnaire",
+        file_path="policies/r1-questionnaire.pdf",
+    )
+    policies.documents = [quotation, questionnaire]
+
+    class _Embedding:
+        dimensions = 2
+        model_id = uuid4()
+        distance_metric = "cosine"
+
+        async def embed_query(self, query: str) -> list[float]:
+            assert "quotation" in query.lower()
+            return [0.1, 0.2]
+
+    class _Chunks:
+        async def search(self, **kwargs: Any) -> list[RetrievedChunk]:
+            assert set(kwargs["source_ids"]) == {quotation.id, questionnaire.id}
+            return [
+                RetrievedChunk(
+                    chunk_id=uuid4(),
+                    source_type="policy_document",
+                    source_id=quotation.id,
+                    chunk_text="The quotation offers property coverage with estimated receipts.",
+                    section_ref="Quotation summary",
+                    page_number=1,
+                    metadata={},
+                    semantic_similarity=0.91,
+                )
+            ]
+
+    indexed_ids: list[UUID] = []
+
+    async def download_document(self: RagService, file_path: str) -> bytes:
+        _ = self
+        assert file_path.startswith("policies/")
+        return b"%PDF-1.7 test file"
+
+    async def ensure_vectors(self: RagService, **kwargs: Any) -> None:
+        _ = self
+        indexed_ids.append(kwargs["document_id"])
+
+    monkeypatch.setattr(RagService, "_download_document", download_document)
+    monkeypatch.setattr(RagService, "_ensure_policy_vectors", ensure_vectors)
+    service = object.__new__(RagService)
+    service._policies = policies
+    service._session = _CommitCounter()
+    service._embedding = _Embedding()
+    service._chunks = _Chunks()
+    service._settings = SimpleNamespace(rag_min_similarity=0.6)
+    conversation = Conversation(
+        user_id="user-1",
+        policy_context={"policy_id": str(policy_id), "revision_id": str(r3_id)},
+    )
+
+    context = await service._prepare_policy_context(
+        message="i want to know about the R1 quotation, give me a short summary of the quotation",
+        conversation=conversation,
+        user_id=str(uuid4()),
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert policies.requested_revision_label == "R1"
+    assert set(indexed_ids) == {quotation.id, questionnaire.id}
+    assert conversation.policy_context["revision_id"] == str(r1_id)
+    assert "The quotation offers property coverage" in context.prompt_context
+    assert context.citations[1]["doc_code"] == "quotation"
+
+
+async def test_quote_id_followup_keeps_saved_policy_and_explicit_revision() -> None:
+    """Do not treat a relative phrase as a new policyholder or lose R1 context."""
+    policy_id = uuid4()
+    r1_id = uuid4()
+    r3_id = uuid4()
+    service = object.__new__(RagService)
+    service._policies = _CompletePolicyMetadata(
+        policy_id=policy_id,
+        holder_id=uuid4(),
+        revision_id=r1_id,
+        holder_name="Will Smith",
+    )
+    service._session = _CommitCounter()
+    conversation = Conversation(
+        user_id="user-1",
+        policy_context={"policy_id": str(policy_id), "revision_id": str(r3_id)},
+    )
+    message = "give me Quote ID for the above revision r1 for which you gave details"
+
+    context = await service.prepare_context(
+        message=message,
+        conversation=conversation,
+        user_id=str(uuid4()),
+        intent_hint="personal",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert _POLICYHOLDER_NAME.search(message) is None
+    assert service._policies.requested_revision_label == "r1"
+    assert conversation.policy_context["policy_id"] == str(policy_id)
+    assert conversation.policy_context["revision_id"] == str(r1_id)
+    assert context.fallback is None
+    assert context.citations[0]["source_type"] == "policy_database"
+
+
+async def test_policy_fields_followup_uses_saved_policy_and_reports_unavailable_type() -> None:
+    """Answer structured follow-up fields from the selected policy without losing context."""
+    service = object.__new__(RagService)
+    policy_id = uuid4()
+    revision_id = uuid4()
+    service._policies = _CompletePolicyMetadata(
+        policy_id=policy_id,
+        holder_id=uuid4(),
+        revision_id=revision_id,
+    )
+    service._session = _CommitCounter()
+    conversation = Conversation(
+        user_id="user-1",
+        policy_context={"policy_id": str(policy_id), "revision_id": str(revision_id)},
+    )
+
+    context = await service.prepare_context(
+        message="give me the policy type, id effective dates as well as revision version",
+        conversation=conversation,
+        user_id=str(uuid4()),
+        intent_hint="personal",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.fallback == (
+        "Policy ID: P-10-2026-4\n"
+        "Effective dates: 10/06/2026 – 10/06/2027\n"
+        "Revision: R1\n"
+        "Policy type: I couldn’t verify this from the policy record available to me."
+    )
+    assert context.citations[0]["fields"] == ["policy_id", "effective_dates", "revision"]
+    assert conversation.policy_context["policy_id"] == str(policy_id)
 
 
 async def test_failed_explicit_policy_selection_clears_old_scope_and_prompts_helpfully() -> None:
@@ -656,6 +1056,8 @@ class _CompletePolicyMetadata:
             policy_holder_id=holder_id,
         )
         self.revision = SimpleNamespace(id=revision_id, revision_label="R1")
+        self.requested_revision_label: str | None = None
+        self.documents: list[Any] = []
         self.metadata = PolicyMetadata(
             policy_id=policy_id,
             policy_code="P-10-2026-4",
@@ -669,8 +1071,8 @@ class _CompletePolicyMetadata:
         )
 
     async def get_user_identity(self, user_id: UUID) -> PublicUserIdentity:
-        _ = user_id
-        return PublicUserIdentity(user_type="1", names=())
+        names = (self.holder_name,) if user_id == self.policy.policy_holder_id else ()
+        return PublicUserIdentity(user_type="1", names=names)
 
     async def find_policyholders_by_name(self, full_name: str) -> list[Any]:
         assert full_name.casefold() == self.holder_name.casefold()
@@ -681,12 +1083,16 @@ class _CompletePolicyMetadata:
         return self.policy
 
     async def get_revision(self, **kwargs: Any) -> Any:
-        _ = kwargs
+        self.requested_revision_label = kwargs.get("revision_label")
         return self.revision
 
     async def get_policy_metadata(self, **kwargs: Any) -> PolicyMetadata:
         _ = kwargs
         return self.metadata
+
+    async def get_visible_policy_documents(self, **kwargs: Any) -> list[Any]:
+        _ = kwargs
+        return self.documents
 
 
 class _CommitCounter:
@@ -720,6 +1126,20 @@ async def test_public_user_enum_status_columns_are_cast_to_text() -> None:
     statement, _ = fake_session.statements[0]
     assert "CAST(public.users.is_active AS VARCHAR)" in statement
     assert "CAST(public.users.is_block AS VARCHAR)" in statement
+
+
+async def test_visible_policy_documents_include_related_file_types() -> None:
+    """Select all visible files for a revision without limiting the query to declarations."""
+    fake_session = _FakeSession()
+    repository = PolicyRepository(fake_session)  # type: ignore[arg-type]
+
+    await repository.get_visible_policy_documents(policy_id=uuid4(), revision_id=uuid4())
+
+    statement, _ = fake_session.statements[0]
+    assert "public.policy_documents.doc_code =" not in statement
+    assert "is_visible_for_policyholder IS true" in statement
+    assert "deleted_at IS NULL" in statement
+    assert "public.policy_documents.policy_revision_id =" in statement
 
 
 async def test_manual_authorization_rejects_management_staff() -> None:

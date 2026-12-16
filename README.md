@@ -156,9 +156,10 @@ reported for the active embedding model and is one of `not_indexed`, `processing
 or `partial_images`. List items include the document ID, flow key, product type, title, version, token
 count, status, and creation time. `GET /api/v1/manuals/{document_id}` returns the same metadata plus
 chunk count, vectorized time, and last progress time for the active embedding model.
-Policy RAG reads declarations from `public.policy_documents`
-only when the file is non-deleted, a declaration file, and visible to the policyholder; document
-generation status is not used as a filter.
+Policy RAG reads every non-deleted file attached to the selected revision from
+`public.policy_documents` when it is visible to the policyholder. This includes declarations,
+quotations, questionnaires, and other related policy files; document generation status is not
+used as a filter. Retrieval remains scoped to the selected policy and revision.
 The migration environment sets that schema for the metadata and Alembic version
 table; it does not inspect or alter the Node application's tables. If this
 service later needs read access to existing application tables, give it a

@@ -1,5 +1,6 @@
 """FastAPI dependencies for auth, services, and repositories."""
 
+from dataclasses import replace
 from typing import Annotated
 
 from fastapi import Depends
@@ -116,6 +117,32 @@ def get_llm_provider(
     return resolved.provider
 
 
+def _resolve_intent_model(settings: Settings, chat_model: ResolvedLLM) -> ResolvedLLM:
+    """Use explicit intent-provider settings or the active chat model for classification."""
+    if any(
+        (
+            settings.intent_llm_provider,
+            settings.intent_llm_base_url,
+            settings.intent_llm_api_key,
+            settings.intent_llm_model,
+        )
+    ):
+        return get_intent_llm(settings)
+
+    return ResolvedLLM(
+        provider=chat_model.provider,
+        config=replace(
+            chat_model.config,
+            temperature=settings.intent_llm_temperature,
+            max_tokens=settings.intent_llm_max_tokens or 16,
+            timeout_seconds=settings.intent_llm_timeout_seconds
+            or chat_model.config.timeout_seconds,
+        ),
+        provider_name=chat_model.provider_name,
+        base_url=chat_model.base_url,
+    )
+
+
 async def get_chat_service(
     session: Annotated[AsyncSession, Depends(get_db)],
     public_session: Annotated[AsyncSession, Depends(get_public_db)],
@@ -124,7 +151,6 @@ async def get_chat_service(
     """Use the active conversation model when configured, otherwise use env settings."""
     model = await ModelRepository(session).get_active_by_type(EmbeddingModelType.CONVERSATION)
     model_id = model.id if model is not None else None
-    intent_resolved = get_intent_llm(settings)
     if model is None:
         resolved = get_chat_llm(settings)
     else:
@@ -151,6 +177,8 @@ async def get_chat_service(
             _chat_llm_cache[key] = resolved
         else:
             resolved = cached
+
+    intent_resolved = _resolve_intent_model(settings, resolved)
 
     rag_service: RagService | None = None
     embedding_model = await ModelRepository(session).get_active_by_type(

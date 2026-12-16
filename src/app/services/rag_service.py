@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
@@ -21,6 +21,7 @@ from app.core.exceptions import (
 )
 from app.llm.base import LLMProvider, ModelConfig
 from app.models.conversation import Conversation
+from app.models.message import Message
 from app.models.public_policy import PublicPolicy
 from app.repositories.chunk_repo import ChunkRepository, RetrievedChunk
 from app.repositories.manual_document_repo import ManualDocumentRepository, ManualDocumentSummary
@@ -44,19 +45,23 @@ _PERSONAL_TERMS = re.compile(
 _HELP_TERMS = re.compile(
     r"\b(help|how do i|manual|screen|dashboard|navigate|flow|menu|button|page|"
     r"step|steps|where|click|open|upload|submit|download|login|log in|sign up|signup|"
-    r"account|system|app|application|assistant|agent)\b",
+    r"account|system|app|application|assistant|agent|portal|integrations?|modules?|guides?)\b",
     re.IGNORECASE,
 )
 _POLICY_CODE = re.compile(r"\bP-[A-Z0-9]+(?:-[A-Z0-9]+){1,4}\b", re.IGNORECASE)
 _REVISION_LABEL = re.compile(
-    r"\b(?:policy\s+)?(?:revision|rev(?:ision)?|version)\s*[:#-]?\s*(R?\d+)\b",
+    r"\b(?:policy\s+)?(?:revision|rev(?:ision)?|version)\s*[:#-]?\s*(R?\d+)\b|"
+    r"\b(R\d+)\b",
     re.IGNORECASE,
 )
 _POLICYHOLDER_NAME = re.compile(
     r"(?:\bfor\s+|\bof\s+(?!\w+\s+for\b)|"
     r"^(?=[A-Z][\w-]*\s+[A-Z][\w-]*(?:['’]s)?"
     r"(?:\s+(?:amended|updated|revised|renewal|declaration|document|pdf)){0,4}\s+policy\b))"
-    r"(?!this\b|that\b|my\b|your\b|our\b|their\b|the\b|any\b)"
+    r"(?!this\b|that\b|my\b|your\b|our\b|their\b|the\b|any\b|it\b|same\b|"
+    r"which\b|what\b|who\b|where\b|when\b|why\b|above\b|previous\b|prior\b|"
+    r"selected\b|current\b|revision\b|version\b|quote\b|quotation\b|"
+    r"give\b|tell\b|show\b|provide\b|share\b|send\b|policy\b|details\b)"
     r"([A-Z][\w-]*(?:\s+[A-Z][\w-]*){1,3}?)"
     r"(?:['’]s)?(?:\s+(?:amended|updated|revised|renewal|declaration|document|pdf))"
     r"{0,4}(?:\s+policy\b|[.!?,]?\s*$)",
@@ -67,9 +72,13 @@ _LATEST_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _POLICY_METADATA_FIELDS = {
-    "policy_id": re.compile(r"\bpolicy\s+(?:id|number|no\.?|code)\b", re.IGNORECASE),
+    "policy_id": re.compile(
+        r"\bpolicy\s+(?:id|number|no\.?|code)\b|\btype\s*,?\s*id\b",
+        re.IGNORECASE,
+    ),
     "effective_dates": re.compile(
-        r"\b(?:effective|policy period|expiration|expiry|start|end)\s+dates?\b|"
+        r"\b(?:effective|policy period|coverage period|term|expiration|expiry|start|end)"
+        r"\s+dates?\b|"
         r"\b(?:effective|expiration|expiry)\s+date\b",
         re.IGNORECASE,
     ),
@@ -80,10 +89,15 @@ _POLICY_METADATA_FIELDS = {
         re.IGNORECASE,
     ),
 }
+_POLICY_TYPE_QUERY = re.compile(r"\bpolicy\s+type\b", re.IGNORECASE)
+_JOKE_QUERY = re.compile(
+    r"\b(?:joke|riddle|funny story|funny one|something funny)\b|\bmake me laugh\b",
+    re.IGNORECASE,
+)
 _METADATA_QUERY_FILLER = re.compile(
     r"\b(?:give|me|only|also|please|show|tell|provide|share|what|is|are|the|a|an|"
     r"with|for|of|and|or|to|this|that|my|your|current|policy|declaration|amended|"
-    r"details|information|about)\b",
+    r"details|information|about|as|well)\b",
     re.IGNORECASE,
 )
 _GREETING_QUERY = re.compile(
@@ -173,6 +187,7 @@ class RagService:
         policy_id: UUID | None,
         revision_id: UUID | None,
         revision_label: str | None,
+        history: list[Message] | None = None,
     ) -> RagContext:
         """Resolve the turn intent, enforce source scope, and return grounded evidence."""
         greeting = _GREETING_QUERY.fullmatch(message)
@@ -197,6 +212,15 @@ class RagService:
         )
         has_help_intent = bool(_HELP_TERMS.search(message))
 
+        if not has_personal_intent and not has_help_intent and _JOKE_QUERY.search(message):
+            return RagContext(
+                intent="help",
+                prompt_context="",
+                citations=[],
+                scope_notice=self._capability_summary(),
+                conversational=True,
+            )
+
         if not has_personal_intent and (
             _CAPABILITY_QUERY.search(message)
             or (not has_help_intent and intent_hint in {"conversational", "other"})
@@ -219,6 +243,7 @@ class RagService:
                 policy_id=policy_id,
                 revision_id=revision_id,
                 revision_label=revision_label,
+                history=history,
             )
         if (
             has_personal_intent
@@ -232,8 +257,9 @@ class RagService:
                 policy_id=policy_id,
                 revision_id=revision_id,
                 revision_label=revision_label,
+                history=history,
             )
-        return await self._prepare_manual_context(message)
+        return await self._prepare_manual_context(message, history=history)
 
     async def _prepare_mixed_context(
         self,
@@ -244,6 +270,7 @@ class RagService:
         policy_id: UUID | None,
         revision_id: UUID | None,
         revision_label: str | None,
+        history: list[Message] | None = None,
     ) -> RagContext:
         """Retrieve both allowed sources and retain evidence only from each trusted scope."""
         private_names: tuple[str, ...] = ()
@@ -258,7 +285,11 @@ class RagService:
         notices: list[str] = []
         redact_values: tuple[str, ...] = private_names
         try:
-            help_context = await self._prepare_manual_context(message, private_names)
+            help_context = await self._prepare_manual_context(
+                message,
+                private_names,
+                history=history,
+            )
         except AppError:
             help_context = RagContext("help", "", [])
             notices.append("I could not retrieve the help guides for that part.")
@@ -270,6 +301,7 @@ class RagService:
                 policy_id=policy_id,
                 revision_id=revision_id,
                 revision_label=revision_label,
+                history=history,
             )
             redact_values = tuple(dict.fromkeys((*private_names, *policy_context.redact_values)))
         except UnauthorizedError:
@@ -372,6 +404,7 @@ class RagService:
         policy_id: UUID | None,
         revision_id: UUID | None,
         revision_label: str | None,
+        history: list[Message] | None = None,
     ) -> RagContext:
         """Authorize a policy selection, persist its revision, and retrieve declaration text."""
         try:
@@ -481,7 +514,11 @@ class RagService:
         selected_label = revision_label
         if selected_revision_id is None and selected_label is None and not use_latest:
             label_match = _REVISION_LABEL.search(message)
-            selected_label = label_match.group(1) if label_match else None
+            selected_label = (
+                next((group for group in label_match.groups() if group), None)
+                if label_match
+                else None
+            )
             if selected_label is None and context.get("policy_id") == str(policy.id):
                 try:
                     selected_revision_id = UUID(str(context.get("revision_id")))
@@ -509,6 +546,15 @@ class RagService:
         }
         await self._session.commit()
 
+        retrieval_query = self._contextual_retrieval_query(
+            message,
+            history,
+            intent="personal",
+            policy_id=policy.id,
+            revision_id=revision.id,
+        )
+
+        metadata: PolicyMetadata | None = None
         metadata_fields = _requested_metadata_fields(message)
         if metadata_fields:
             metadata = await self._policies.get_policy_metadata(
@@ -517,6 +563,11 @@ class RagService:
             )
             metadata_answer = _format_policy_metadata(metadata, metadata_fields)
             if metadata_answer is not None and metadata is not None:
+                if _POLICY_TYPE_QUERY.search(message):
+                    metadata_answer += (
+                        "\nPolicy type: I couldn’t verify this from the policy record "
+                        "available to me."
+                    )
                 return RagContext(
                     intent="personal",
                     prompt_context="",
@@ -536,28 +587,88 @@ class RagService:
                     redact_values=(*redact_names, policy.policy_code),
                 )
 
-        document = await self._policies.get_visible_declaration(
+        if metadata is None:
+            metadata = await self._policies.get_policy_metadata(
+                policy_id=policy.id,
+                revision_id=revision.id,
+            )
+
+        documents = await self._policies.get_visible_policy_documents(
             policy_id=policy.id,
             revision_id=revision.id,
         )
-        if document is None or not document.file_path:
-            return RagContext(
+        if not documents:
+            return self._include_policy_identity(
+                RagContext(
+                    intent="personal",
+                    prompt_context="",
+                    citations=[],
+                    fallback=(
+                        "I could not find a visible policy document for the selected revision."
+                    ),
+                    scope_notice=(
+                        "No visible policy documents were available for this revision. Answer "
+                        "only from the structured policy-record fields supplied."
+                    ),
+                    redact_values=(*redact_names, policy.policy_code),
+                ),
+                policy=policy,
+                revision_id=revision.id,
+                revision_label=revision.revision_label,
+                policyholder_name=(
+                    policyholder_identity.names[0] if policyholder_identity else None
+                ),
+                metadata=metadata,
+            )
+        indexable_documents = []
+        skipped_documents = 0
+        for document in documents:
+            if not document.file_path:
+                continue
+            try:
+                pdf_bytes = await self._download_document(document.file_path)
+                content_hash = pdf_extraction_hash(pdf_bytes)
+                await self._ensure_policy_vectors(
+                    document_id=document.id,
+                    policy=policy,
+                    pdf_bytes=pdf_bytes,
+                    content_hash=content_hash,
+                    document_title=f"{document.doc_code or 'Policy document'}: {document.name}",
+                )
+                indexable_documents.append(document)
+            except AppError as exc:
+                skipped_documents += 1
+                logger.warning(
+                    "related_policy_document_skipped",
+                    document_id=str(document.id),
+                    error_code=exc.code,
+                )
+
+        if not indexable_documents:
+            context = RagContext(
                 intent="personal",
                 prompt_context="",
                 citations=[],
-                fallback="I could not find a visible declaration for the selected revision.",
+                fallback="I could not read the visible policy documents for this revision.",
+                scope_notice=(
+                    "No related document text could be read. Answer only from the structured "
+                    "policy-record fields supplied."
+                ),
                 redact_values=(*redact_names, policy.policy_code),
             )
-        pdf_bytes = await self._download_document(document.file_path)
-        content_hash = pdf_extraction_hash(pdf_bytes)
-        await self._ensure_policy_vectors(
-            document_id=document.id,
-            policy=policy,
-            pdf_bytes=pdf_bytes,
-            content_hash=content_hash,
-        )
+            return self._include_policy_identity(
+                context,
+                policy=policy,
+                revision_id=revision.id,
+                revision_label=revision.revision_label,
+                policyholder_name=(
+                    policyholder_identity.names[0] if policyholder_identity else None
+                ),
+                metadata=metadata,
+            )
+
         query_vector = await self._embedding.embed_query(
-            _redact_retrieval_query(message, redact_names, policy.policy_code)
+            _redact_retrieval_query(retrieval_query, redact_names, policy.policy_code)
         )
         found = await self._chunks.search(
             embedding=query_vector,
@@ -565,10 +676,23 @@ class RagService:
             embedding_model_id=self._embedding.model_id,
             tenant_id=policy.policy_holder_id,
             policy_id=policy.id,
-            source_id=document.id,
+            source_ids=[document.id for document in indexable_documents],
             query=message,
             distance_metric=self._embedding.distance_metric,
         )
+        document_by_id = {document.id: document for document in indexable_documents}
+        found = [
+            replace(
+                chunk,
+                metadata={
+                    **chunk.metadata,
+                    "document_name": document_by_id[chunk.source_id].name,
+                    "doc_code": document_by_id[chunk.source_id].doc_code,
+                },
+            )
+            for chunk in found
+            if chunk.source_id in document_by_id
+        ]
         rag_context = self._format_context(
             "personal",
             found,
@@ -577,12 +701,21 @@ class RagService:
             revision_label=revision.revision_label,
             redact_values=(*redact_names, policy.policy_code),
         )
+        if skipped_documents and rag_context.scope_notice is None:
+            rag_context = replace(
+                rag_context,
+                scope_notice=(
+                    "Some related policy documents could not be read. Use only the supplied "
+                    "policy record and retrieved document excerpts."
+                ),
+            )
         return self._include_policy_identity(
             rag_context,
             policy=policy,
             revision_id=revision.id,
             revision_label=revision.revision_label,
             policyholder_name=(policyholder_identity.names[0] if policyholder_identity else None),
+            metadata=metadata,
         )
 
     @staticmethod
@@ -593,16 +726,38 @@ class RagService:
         revision_id: UUID,
         revision_label: str | None,
         policyholder_name: str | None,
+        metadata: PolicyMetadata | None = None,
     ) -> RagContext:
         """Pair retrieved declaration excerpts with the authorized DB selection facts."""
-        if not context.citations or not context.prompt_context:
+        if metadata is None and (not context.citations or not context.prompt_context):
             return context
 
         facts = [f"Policy ID: {policy.policy_code}"]
+        fields = ["policy_id"]
         if policyholder_name:
             facts.insert(0, f"Policyholder: {policyholder_name}")
+            fields.insert(0, "policyholder")
         if revision_label:
             facts.append(f"Revision: {revision_label}")
+            fields.append("revision")
+        if metadata is not None:
+            def format_date(value: datetime | None) -> str | None:
+                return value.strftime("%m/%d/%Y") if value is not None else None
+
+            if metadata.effective_date is not None and metadata.expiration_date is not None:
+                facts.append(
+                    "Effective dates: "
+                    f"{format_date(metadata.effective_date)} – "
+                    f"{format_date(metadata.expiration_date)}"
+                )
+                fields.append("effective_dates")
+            if metadata.total_premium is not None:
+                facts.append(f"Total property premium: ${metadata.total_premium:,.2f}")
+                fields.append("total_property_premium")
+            current_state = metadata.current_state or metadata.status
+            if current_state:
+                facts.append(f"Current state: {current_state.replace('_', ' ').title()}")
+                fields.append("current_state")
 
         def shift_citation(match: re.Match[str]) -> str:
             return f"[C{int(match.group(1)) + 1}]"
@@ -615,34 +770,102 @@ class RagService:
             "policy_code": policy.policy_code,
             "revision_id": str(revision_id),
             "revision_label": revision_label,
-            "fields": ["policyholder", "policy_id", "revision"],
+            "fields": fields,
         }
+        document_context = context.prompt_context
+        if document_context:
+            document_context = re.sub(r"\[C(\d+)\]", shift_citation, document_context)
         return RagContext(
             intent=context.intent,
             prompt_context=(
                 "[C1] AUTHORIZED POLICY RECORD:\n"
                 + "\n".join(facts)
-                + "\n\n"
-                + re.sub(r"\[C(\d+)\]", shift_citation, context.prompt_context)
+                + (f"\n\n{document_context}" if document_context else "")
             ),
             citations=[policy_citation, *context.citations],
-            fallback=context.fallback,
+            fallback=None if metadata is not None else context.fallback,
             scope_notice=context.scope_notice,
             redact_values=context.redact_values,
             conversational=context.conversational,
         )
 
+    @staticmethod
+    def _contextual_retrieval_query(
+        message: str,
+        history: list[Message] | None,
+        *,
+        intent: str,
+        policy_id: UUID | None = None,
+        revision_id: UUID | None = None,
+    ) -> str:
+        """Add the last same-scope user topic to short follow-ups for semantic retrieval."""
+        if not history:
+            return message
+        followup = len(message.split()) <= 8 or bool(
+            re.search(
+                r"\b(it|that|this|those|these|above|same|again|more|also|then|earlier|"
+                r"previous|what about|which one|for it|from there|shorter|simpler)\b",
+                message,
+                re.IGNORECASE,
+            )
+        )
+        if not followup:
+            return message
+
+        prior_turns = history
+        if (
+            prior_turns
+            and prior_turns[-1].role == "user"
+            and prior_turns[-1].content == message
+        ):
+            prior_turns = prior_turns[:-1]
+
+        pending_user: str | None = None
+        matching_questions: list[str] = []
+        for item in prior_turns:
+            if item.role == "user":
+                pending_user = item.content
+                continue
+            if item.role != "assistant":
+                continue
+
+            source_matches = False
+            for citation in item.citations or []:
+                if policy_id is None:
+                    source_matches = citation.get("source_type") == "manual_document"
+                else:
+                    source_matches = (
+                        citation.get("policy_id") == str(policy_id)
+                        and citation.get("revision_id") == str(revision_id)
+                    )
+                if source_matches:
+                    break
+            if item.intent == intent and source_matches and pending_user:
+                matching_questions.append(pending_user)
+            pending_user = None
+
+        if not matching_questions:
+            return message
+        return f"Previous same-scope question: {matching_questions[-1]}\nFollow-up: {message}"
+
     async def _prepare_manual_context(
         self,
         message: str,
         redact_values: tuple[str, ...] = (),
+        *,
+        history: list[Message] | None = None,
     ) -> RagContext:
         """Retrieve published manual chunks using a null tenant filter."""
         documents = await self._manuals.list_published()
         for document in documents:
             await self._ensure_manual_vectors(document)
+        retrieval_query = self._contextual_retrieval_query(
+            message,
+            history,
+            intent="help",
+        )
         query_vector = await self._embedding.embed_query(
-            _redact_retrieval_query(message, redact_values)
+            _redact_retrieval_query(retrieval_query, redact_values)
         )
         chunks: list[RetrievedChunk] = []
         # Manuals use SQL NULL as their public tenant.
@@ -699,6 +922,7 @@ class RagService:
         policy: PublicPolicy,
         pdf_bytes: bytes,
         content_hash: str,
+        document_title: str = "Policy document",
     ) -> None:
         """Lazily parse, embed, and persist an authorized declaration for the active model."""
         status = await self._statuses.get(
@@ -741,7 +965,7 @@ class RagService:
             ]
             vectors = await self._embed_chunks(
                 [row[0] for row in stored_chunks],
-                title="Policy declaration",
+                title=document_title,
             )
             await self._chunks.replace_source(
                 source_type="policy_document",
@@ -945,6 +1169,35 @@ class RagService:
             )
         ][:8]
         if not supported_chunks:
+            if intent == "help":
+                return RagContext(
+                    intent=intent,
+                    prompt_context="",
+                    citations=[],
+                    scope_notice=(
+                        "The available help guides do not support a specific answer to this "
+                        "request. Do not guess or add product facts. Acknowledge the request and "
+                        "ask which screen, action, or step the user means."
+                    ),
+                    conversational=True,
+                    redact_values=redact_values,
+                )
+            if intent == "personal" and policy is not None:
+                return RagContext(
+                    intent=intent,
+                    prompt_context="",
+                    citations=[],
+                    fallback=(
+                        "I couldn’t find that detail in the selected policy documents. Which "
+                        "coverage, limit, or section would you like me to check?"
+                    ),
+                    scope_notice=(
+                        "No relevant passage was retrieved from the selected revision's visible "
+                        "policy documents. Do not infer quotation, questionnaire, or coverage "
+                        "details that are not in the supplied policy record."
+                    ),
+                    redact_values=redact_values,
+                )
             return RagContext(
                 intent=intent,
                 prompt_context="",
@@ -969,8 +1222,21 @@ class RagService:
                 citation["policy_id"] = str(policy.id)
                 citation["revision_id"] = str(revision_id) if revision_id else None
                 citation["revision_label"] = revision_label
+                if chunk.metadata.get("doc_code"):
+                    citation["doc_code"] = chunk.metadata["doc_code"]
+                if chunk.metadata.get("document_name"):
+                    citation["document_name"] = chunk.metadata["document_name"]
             citations.append(citation)
-            blocks.append(f"[{reference}] {chunk.chunk_text}")
+            document_label = " — ".join(
+                str(value)
+                for value in (
+                    chunk.metadata.get("doc_code"),
+                    chunk.metadata.get("document_name"),
+                )
+                if value
+            )
+            source_prefix = f"{document_label}\n" if document_label else ""
+            blocks.append(f"[{reference}] {source_prefix}{chunk.chunk_text}")
         return RagContext(
             intent=intent,
             prompt_context="\n\n".join(blocks),
@@ -1005,6 +1271,7 @@ def _requested_metadata_fields(message: str) -> tuple[str, ...]:
         remainder = pattern.sub(" ", remainder)
     for pattern in (_POLICYHOLDER_NAME, _POLICY_CODE, _REVISION_LABEL):
         remainder = pattern.sub(" ", remainder)
+    remainder = _POLICY_TYPE_QUERY.sub(" ", remainder)
     remainder = _METADATA_QUERY_FILLER.sub(" ", remainder)
     remainder = re.sub(r"[^a-z0-9]+", " ", remainder, flags=re.IGNORECASE).strip()
     return fields if not remainder else ()

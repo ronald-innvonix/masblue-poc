@@ -11,11 +11,12 @@ from pydantic import ValidationError
 from app.api.deps import get_chat_service
 from app.llm.base import ModelConfig, TokenUsage
 from app.models.message import Message
-from app.schemas.chat import ChatRequest
+from app.schemas.chat import ChatRequest, ChatResponse
 from app.schemas.common import CurrentUser
 from app.services.chat_service import (
     DEFAULT_CHAT_SYSTEM_PROMPT,
     INPUT_LIMIT_REPLY,
+    MARKDOWN_RESPONSE_GUIDANCE,
     RESPONSE_LIMIT_REPLY,
     ChatService,
 )
@@ -111,10 +112,24 @@ def test_chat_stream_returns_server_sent_events(
     assert "data: [DONE]" in response.text
 
 
-def test_default_prompt_requests_readable_markdown() -> None:
-    """Verify the assistant prompt asks for nested, readable Markdown formatting."""
-    assert "Use Markdown when it improves readability" in DEFAULT_CHAT_SYSTEM_PROMPT
-    assert "Nest related sub-points under their parent item" in DEFAULT_CHAT_SYSTEM_PROMPT
+def test_prompt_applies_markdown_guidance_to_custom_and_default_prompts() -> None:
+    """Keep a Markdown response contract even when the system prompt is customized."""
+    assert "Format every response as Markdown" in MARKDOWN_RESPONSE_GUIDANCE
+    assert "Nest related sub-points under their parent item" in MARKDOWN_RESPONSE_GUIDANCE
+
+    for base_prompt in (DEFAULT_CHAT_SYSTEM_PROMPT, "Custom assistant instructions", None):
+        service = object.__new__(ChatService)
+        service._system_prompt = base_prompt
+        messages = service._build_messages([], RagContext("other", "", []))
+
+        assert MARKDOWN_RESPONSE_GUIDANCE in messages[0].content
+
+
+def test_chat_response_declares_markdown_content_format() -> None:
+    """Expose Markdown rendering metadata to chat clients."""
+    response = ChatResponse(conversation_id=None, message="Hello")
+
+    assert response.content_format == "markdown"
 
 
 def test_token_limits_reject_long_input_and_clamp_generated_output() -> None:
@@ -140,6 +155,32 @@ def test_response_token_limit_respects_a_smaller_model_configured_cap() -> None:
     service._model_config = ModelConfig(model="test-model", max_tokens=512)
 
     assert service._bounded_response_config().max_tokens == 512
+
+
+def test_fallback_classifier_does_not_reuse_help_intent_for_a_joke() -> None:
+    """Treat an unrelated joke request as other even after a help answer."""
+    conversation = type("ConversationStub", (), {"policy_context": {}})()
+    history = [Message(role="assistant", content="Help answer", intent="help")]
+
+    assert ChatService._fallback_intent("Tell me a joke", conversation, history) == "other"
+    funny_one_intent = ChatService._fallback_intent(
+        "Could you tell me a funny one?",
+        conversation,
+        history,
+    )
+    assert funny_one_intent == "other"
+    assert ChatService._fallback_intent("Make me laugh", conversation, history) == "other"
+    assert ChatService._fallback_intent("Can you make that shorter?", conversation, history) == (
+        "help"
+    )
+    assert (
+        ChatService._fallback_intent(
+            "Tell me about third party integrations",
+            conversation,
+            history,
+        )
+        == "help"
+    )
 
 
 def test_help_prompt_history_excludes_personal_policy_turns() -> None:
@@ -286,6 +327,8 @@ async def test_classifier_receives_recent_user_context_and_saves_usage() -> None
             _ = config
             prompt = "\n".join(item.content for item in messages).lower()
             assert "what about that?" in prompt
+            assert "what is my policy premium?" in prompt
+            assert "your premium is $100" in prompt
             assert "prior assistant intent: personal" in prompt
             assert "an authorized policy is selected: true" in prompt
             return GenerationResult("personal", TokenUsage(input_tokens=21, output_tokens=1))

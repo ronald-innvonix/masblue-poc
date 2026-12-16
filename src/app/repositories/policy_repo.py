@@ -342,3 +342,24 @@ class PolicyRepository:
             .limit(1)
         )
         return result.scalar_one_or_none()
+
+    async def get_visible_policy_documents(
+        self,
+        *,
+        policy_id: UUID,
+        revision_id: UUID,
+    ) -> list[PublicPolicyDocument]:
+        """Return every visible, non-deleted file attached to an authorized revision."""
+        result = await self._session.execute(
+            select(PublicPolicyDocument)
+            .where(
+                PublicPolicyDocument.policy_id == policy_id,
+                PublicPolicyDocument.policy_revision_id == revision_id,
+                cast(PublicPolicyDocument.type, String) == "file",
+                PublicPolicyDocument.is_visible_for_policyholder.is_(True),
+                PublicPolicyDocument.deleted_at.is_(None),
+                PublicPolicyDocument.file_path.is_not(None),
+            )
+            .order_by(PublicPolicyDocument.created_at.desc(), PublicPolicyDocument.id.desc())
+        )
+        return list(result.scalars().all())
