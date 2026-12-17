@@ -21,6 +21,7 @@ from app.repositories.manual_document_repo import ManualDocumentRepository
 from app.repositories.message_repo import MessageRepository
 from app.repositories.model_repo import ModelRepository
 from app.repositories.policy_repo import PolicyRepository
+from app.repositories.product_quote_repo import ProductQuoteRepository
 from app.repositories.vector_status_repo import VectorStatusRepository
 from app.schemas.common import CurrentUser
 from app.services.chat_service import ChatService
@@ -189,6 +190,7 @@ async def get_chat_service(
             session=session,
             embedding=EmbeddingService(embedding_model),
             policies=PolicyRepository(public_session),
+            products=ProductQuoteRepository(public_session),
             chunks=ChunkRepository(session),
             manuals=ManualDocumentRepository(session),
             statuses=VectorStatusRepository(session),

@@ -15,6 +15,7 @@ from app.models.conversation import Conversation
 from app.models.message import Message
 from app.repositories.chunk_repo import ChunkRepository, RetrievedChunk
 from app.repositories.policy_repo import PolicyMetadata, PolicyRepository, PublicUserIdentity
+from app.repositories.product_quote_repo import ProductQuoteRepository
 from app.services.manual_ingestion_service import ManualIngestionService
 from app.services.rag_service import (
     _LATEST_REQUEST,
@@ -24,6 +25,7 @@ from app.services.rag_service import (
     RagContext,
     RagService,
     _format_policy_metadata,
+    _policyholder_name_from_message,
     _requested_metadata_fields,
 )
 from app.utils.document_text import chunks_from_pages
@@ -142,6 +144,57 @@ class _FakeSession:
     ) -> _EmptyResult:
         self.statements.append((str(statement), parameters or {}))
         return _EmptyResult()
+
+
+async def test_policy_type_family_search_uses_columns_defined_by_recursive_cte() -> None:
+    """Use the recursive CTE's ancestor columns when matching type versions."""
+    session = _FakeSession()
+
+    await ProductQuoteRepository(session).find_policy_types(
+        search="homeowners",
+        user_type="1",
+    )
+
+    statement = session.statements[0][0]
+    assert "matched_tree.root_id" not in statement
+    assert "matched_tree.ancestor_id = root_map.root_id" in statement
+    assert "matched_tree.parent_id IS NULL" in statement
+
+
+async def test_purchased_policy_type_question_is_recognized_as_a_policyholder_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep purchased-type questions on the authorized policyholder lookup path."""
+    message = "Which policy type does jacob duckett has purchased?"
+    assert _policyholder_name_from_message(message) == "jacob duckett"
+    service = object.__new__(RagService)
+    calls: list[str] = []
+
+    async def prepare_policy_context(self: RagService, **kwargs: Any) -> RagContext:
+        _ = self, kwargs
+        calls.append("policy")
+        return RagContext(intent="personal", prompt_context="", citations=[])
+
+    async def prepare_product_context(self: RagService, **kwargs: Any) -> RagContext:
+        _ = self, kwargs
+        calls.append("product")
+        return RagContext(intent="product", prompt_context="", citations=[])
+
+    monkeypatch.setattr(RagService, "_prepare_policy_context", prepare_policy_context)
+    monkeypatch.setattr(RagService, "_prepare_product_context", prepare_product_context)
+
+    context = await service.prepare_context(
+        message=message,
+        conversation=Conversation(user_id="user-1", policy_context={}),
+        user_id="user-1",
+        intent_hint="personal",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.intent == "personal"
+    assert calls == ["policy"]
 
 
 class _TermsRestrictedSession(_FakeSession):
@@ -600,10 +653,10 @@ def test_policy_metadata_answer_uses_only_complete_requested_database_fields() -
     )
 
     assert answer == (
-        "Policy ID: P-10-2026-4\n"
-        "Effective dates: 10/06/2026 – 10/06/2027\n"
-        "Revision: R1\n"
-        "Current state: In Force"
+        "- **Policy ID:** P-10-2026-4\n"
+        "- **Effective dates:** 10/06/2026 – 10/06/2027\n"
+        "- **Revision:** R1\n"
+        "- **Current state:** In Force"
     )
     assert incomplete is None
 
@@ -732,10 +785,10 @@ async def test_complete_policy_metadata_answer_skips_document_embedding() -> Non
     )
 
     assert context.fallback == (
-        "Policy ID: P-10-2026-4\n"
-        "Effective dates: 10/06/2026 – 10/06/2027\n"
-        "Revision: R1\n"
-        "Current state: In Force"
+        "- **Policy ID:** P-10-2026-4\n"
+        "- **Effective dates:** 10/06/2026 – 10/06/2027\n"
+        "- **Revision:** R1\n"
+        "- **Current state:** In Force"
     )
     assert context.citations[0]["source_type"] == "policy_database"
     assert service._session.commits == 1
@@ -774,6 +827,7 @@ def test_policy_document_context_includes_structured_dates_and_premium() -> None
         "revision",
         "effective_dates",
         "total_property_premium",
+        "policy_status",
         "current_state",
     ]
 
@@ -831,11 +885,11 @@ async def test_named_holder_premium_question_routes_to_database_lookup() -> None
         revision_label=None,
     )
 
-    assert context.fallback == "Total Property Premium: $7,970.00"
+    assert context.fallback == "- **Total Property Premium:** $7,970.00"
     assert context.citations[0]["source_type"] == "policy_database"
 
 
-async def test_r1_quotation_question_selects_revision_and_searches_related_files(
+async def test_r1_quotation_question_selects_revision_and_matching_document_type(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Use the requested revision and search every visible file attached to it."""
@@ -874,7 +928,7 @@ async def test_r1_quotation_question_selects_revision_and_searches_related_files
 
     class _Chunks:
         async def search(self, **kwargs: Any) -> list[RetrievedChunk]:
-            assert set(kwargs["source_ids"]) == {quotation.id, questionnaire.id}
+            assert set(kwargs["source_ids"]) == {quotation.id}
             return [
                 RetrievedChunk(
                     chunk_id=uuid4(),
@@ -922,7 +976,7 @@ async def test_r1_quotation_question_selects_revision_and_searches_related_files
     )
 
     assert policies.requested_revision_label == "R1"
-    assert set(indexed_ids) == {quotation.id, questionnaire.id}
+    assert set(indexed_ids) == {quotation.id}
     assert conversation.policy_context["revision_id"] == str(r1_id)
     assert "The quotation offers property coverage" in context.prompt_context
     assert context.citations[1]["doc_code"] == "quotation"
@@ -961,7 +1015,9 @@ async def test_quote_id_followup_keeps_saved_policy_and_explicit_revision() -> N
     assert service._policies.requested_revision_label == "r1"
     assert conversation.policy_context["policy_id"] == str(policy_id)
     assert conversation.policy_context["revision_id"] == str(r1_id)
-    assert context.fallback is None
+    assert context.fallback == (
+        f"- **Quote ID:** {service._policies.metadata.quote_id}\n- **Revision:** R1"
+    )
     assert context.citations[0]["source_type"] == "policy_database"
 
 
@@ -992,10 +1048,10 @@ async def test_policy_fields_followup_uses_saved_policy_and_reports_unavailable_
     )
 
     assert context.fallback == (
-        "Policy ID: P-10-2026-4\n"
-        "Effective dates: 10/06/2026 – 10/06/2027\n"
-        "Revision: R1\n"
-        "Policy type: I couldn’t verify this from the policy record available to me."
+        "- **Policy ID:** P-10-2026-4\n"
+        "- **Effective dates:** 10/06/2026 – 10/06/2027\n"
+        "- **Revision:** R1\n"
+        "- **Policy type:** I couldn’t verify this from the policy record available to me."
     )
     assert context.citations[0]["fields"] == ["policy_id", "effective_dates", "revision"]
     assert conversation.policy_context["policy_id"] == str(policy_id)
@@ -1055,7 +1111,12 @@ class _CompletePolicyMetadata:
             policy_code="P-10-2026-4",
             policy_holder_id=holder_id,
         )
-        self.revision = SimpleNamespace(id=revision_id, revision_label="R1")
+        quote_id = uuid4()
+        self.revision = SimpleNamespace(
+            id=revision_id,
+            revision_label="R1",
+            quote_id=quote_id,
+        )
         self.requested_revision_label: str | None = None
         self.documents: list[Any] = []
         self.metadata = PolicyMetadata(
@@ -1068,6 +1129,7 @@ class _CompletePolicyMetadata:
             current_state="IN_FORCE",
             revision_id=revision_id,
             revision_label="R1",
+            quote_id=quote_id,
         )
 
     async def get_user_identity(self, user_id: UUID) -> PublicUserIdentity:
@@ -1089,6 +1151,10 @@ class _CompletePolicyMetadata:
     async def get_policy_metadata(self, **kwargs: Any) -> PolicyMetadata:
         _ = kwargs
         return self.metadata
+
+    async def get_policy_insights(self, **kwargs: Any) -> None:
+        _ = kwargs
+        return None
 
     async def get_visible_policy_documents(self, **kwargs: Any) -> list[Any]:
         _ = kwargs

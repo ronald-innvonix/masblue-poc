@@ -74,11 +74,32 @@ The application builds its SQLAlchemy connection from `DB_HOST`, `DB_PORT`, `DB_
 public-schema session uses those same connection settings and runs read-only transactions, so the
 configured database role should have only the permissions it needs, including `SELECT` access to
 `public.users`, `public.policies`, `public.policy_revisions`, `public.policy_documents`,
-`public.agency_staffs`, and `public.agency_policyholders`.
+`public.agency_staffs`, `public.agency_policyholders`, `public.policy_types`,
+`public.policy_type_ratings`, `public.policy_type_optionals`, `public.policy_type_questions`,
+`public.policy_type_agencies`, `public.agencies`, `public.quotes`, `public.quote_properties`,
+`public.quote_properties_ratings`, `public.quote_properties_optionals`, `public.quote_policy_wides`,
+`public.claims`, `public.quotes_additional_insured`, `public.policy_type_forms`,
+`public.policy_type_optional_cl_forms`, `public.policy_type_rating_forms`, `public.policy_forms`,
+`public.policy_forms_versions`, `public.policy_templates`, and
+`public.policy_template_question_answers`.
 Policy retrieval uses the configured chat and embedding models, with the same retrieval flow as
 manual documents. Access is enforced by role-scoped queries against the public management tables;
 that connection uses a read-only database role and read-only transactions. User policy queries and
 retrieved policy chunks are redacted for common direct identifiers before provider calls.
+The assistant also reads the active product catalog and saved quotations from the INVX tables above.
+Product and quote answers are role-scoped; quote premium estimates come from the saved quote, with
+its persisted rating and optional components available for a read-only recalculation. A new quote
+cannot be priced from product metadata alone, so the assistant asks the policy type's quote
+questions instead of inventing inputs or creating a quote.
+Policy questions can also resolve purchased types from the selected policy revision, list selected
+optional coverages and liabilities, count visible policies and claims, and report the policy's
+payment label and additional-insured count. Policy status filters use the policy status column
+(separate from lifecycle labels), including active, expired, suspended, cancelled, archived, and
+pending-payment records. Claim questions can count claims by status or list claim status and policy
+code across an authorized policyholder's portfolio or selected policy. These facts are queried only
+after policy authorization.
+Product inquiries can return linked policy forms, structured quote/application questions, and
+role-visible active templates. Template answers and form files are not returned by these lookups.
 
 After configuring an active embedding row in `ai_chat.models`, provision its vector index with
 `uv run python -m app.seeders.embedding_indexes` using a database role permitted to create indexes.
@@ -107,9 +128,13 @@ message. Classification only routes retrieval; policy language and selectors alw
 policy authorization. Mixed help and policy questions retrieve each source separately
 and answer only the portions supported by that source. Policyholder access is limited to their own
 policies; management and agency staff retain their assigned-policy scopes; super admins retain their
-existing broader access. A full policyholder name in a possessive policy query can select that
-holder's policy, and numeric revision requests match labels such as `Revision 1` or `R1`. Retrieval
-uses a more permissive relevance cutoff
+existing broader access. Policy lookup accepts policyholder names in possessive and `for <name>`
+phrases, policy codes, year filters, and active/current-state wording. When a name matches multiple
+holders or policies, the assistant shows a short, role-authorized numbered list and carries the
+original question forward when the user chooses an option. It can then narrow visible quotation,
+questionnaire, and declaration files and ask the user to choose when several files match. Numeric
+revision requests match labels such as `Revision 1` or `R1`; short numbered replies resolve the
+current clarification. Retrieval uses a more permissive relevance cutoff
 (`RAG_MIN_SIMILARITY`, default `0.45`) plus full-text matches, then politely redirects when the
 available documents do not support an answer. Greetings, brief social exchanges, and unrelated
 questions receive a polite acknowledgment and redirect to supported help or policy topics.

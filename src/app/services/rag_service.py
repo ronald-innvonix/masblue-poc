@@ -25,7 +25,15 @@ from app.models.message import Message
 from app.models.public_policy import PublicPolicy
 from app.repositories.chunk_repo import ChunkRepository, RetrievedChunk
 from app.repositories.manual_document_repo import ManualDocumentRepository, ManualDocumentSummary
-from app.repositories.policy_repo import SUPER_ADMIN, PolicyMetadata, PolicyRepository
+from app.repositories.policy_repo import (
+    AGENCY_USER,
+    MANAGEMENT_STAFF,
+    POLICY_HOLDER,
+    SUPER_ADMIN,
+    PolicyMetadata,
+    PolicyRepository,
+)
+from app.repositories.product_quote_repo import PolicyTypeDetails, ProductQuoteRepository
 from app.repositories.vector_status_repo import VectorStatusRepository
 from app.services.embedding_service import EmbeddingService
 from app.utils.document_text import (
@@ -39,7 +47,8 @@ from app.utils.document_text import (
 logger = structlog.get_logger(__name__)
 _PERSONAL_TERMS = re.compile(
     r"\b(my policy|my coverage|my deductible|my declaration|my premium|policy number|"
-    r"policy|premium|coverage|deductible|endorsement|declaration|revision|claim|insured)\b",
+    r"policy|premium|coverage|deductible|endorsement|declaration|revision|claim|insured|"
+    r"quotation|quote|questionnaire|payment method|additional insured|liabilit(?:y|ies))\b",
     re.IGNORECASE,
 )
 _HELP_TERMS = re.compile(
@@ -67,6 +76,32 @@ _POLICYHOLDER_NAME = re.compile(
     r"{0,4}(?:\s+policy\b|[.!?,]?\s*$)",
     re.IGNORECASE,
 )
+_POSSESSIVE_POLICYHOLDER_NAME = re.compile(
+    r"\b([A-Z][\w-]*(?:\s+[A-Z][\w-]*){1,3})['’]s\s+"
+    r"(?:(?:current|active|first|latest|newest|most recent|policy|policies|"
+    r"quotation|quote|questionnaire|declaration|in|for|during|of|year)\b|20\d{2}\b|"
+    r"claims?\b|\s){0,10}.*\b(?:policy|policies|quotation|quote|questionnaire|"
+    r"declaration|document|claims?)\b",
+    re.IGNORECASE,
+)
+_POLICY_YEAR = re.compile(r"\b(20\d{2})\b")
+_ACTIVE_POLICY_REQUEST = re.compile(
+    r"\b(?:active|in[- ]force|currently in force|current\s+(?:active\s+)?"
+    r"polic(?:y|ies)\b(?!\s+(?:status|state|id|code|number|revision)))\b",
+    re.I,
+)
+_SELECTION_CHOICE = re.compile(r"^\s*(?:(?:option|number|no\.?|#)\s*)?(\d{1,2})\s*[.!)]?\s*$", re.I)
+_ORDINAL_POLICY = re.compile(r"\b(first|second|third|fourth|fifth)\b", re.I)
+_ORDINAL_CHOICE = re.compile(
+    r"^\s*(?:the\s+)?(first|second|third|fourth|fifth)"
+    r"(?:\s+(?:one|option|policy|document|holder))?\s*[.!)]?\s*$",
+    re.I,
+)
+_DOCUMENT_KINDS = {
+    "quotation": re.compile(r"\b(quotation|quote)\b", re.I),
+    "questionnaire": re.compile(r"\b(questionnaire|application form)\b", re.I),
+    "declaration": re.compile(r"\b(declaration)\b", re.I),
+}
 _LATEST_REQUEST = re.compile(
     r"\b(latest|newest|most recent)\b",
     re.IGNORECASE,
@@ -76,6 +111,7 @@ _POLICY_METADATA_FIELDS = {
         r"\bpolicy\s+(?:id|number|no\.?|code)\b|\btype\s*,?\s*id\b",
         re.IGNORECASE,
     ),
+    "quote_id": re.compile(r"\bquote\s+(?:id|number|no\.?|code)\b", re.IGNORECASE),
     "effective_dates": re.compile(
         r"\b(?:effective|policy period|coverage period|term|expiration|expiry|start|end)"
         r"\s+dates?\b|"
@@ -83,13 +119,112 @@ _POLICY_METADATA_FIELDS = {
         re.IGNORECASE,
     ),
     "revision": re.compile(r"\b(?:revision|rev(?:ision)?|version)\b", re.IGNORECASE),
-    "current_state": re.compile(r"\b(?:current\s+)?(?:state|status)\b", re.IGNORECASE),
+    "policy_status": re.compile(
+        r"\bpolicy\s+status\b|\bstatus\s+of\s+(?:(?:this|the|his|her|their)\s+)?policy\b|"
+        r"\bwhat(?:'s|\s+is)\s+(?:the\s+)?status\b",
+        re.IGNORECASE,
+    ),
+    "current_state": re.compile(
+        r"\b(?:policy\s+)?(?:lifecycle|current\s+state)\b",
+        re.IGNORECASE,
+    ),
     "total_property_premium": re.compile(
         r"\b(?:total\s+property\s+premium|property\s+premium|total\s+premium)\b",
         re.IGNORECASE,
     ),
 }
 _POLICY_TYPE_QUERY = re.compile(r"\bpolicy\s+type\b", re.IGNORECASE)
+_POLICYHOLDER_TYPES_QUERY = re.compile(
+    r"\b(?:which|what)\s+policy\s+types?\b.*\b(?:purchased|bought|own|has|have)\b|"
+    r"\bpolicy\s+types?\b.*\b(?:purchased|bought)\b",
+    re.IGNORECASE,
+)
+_POLICY_COUNT_QUERY = re.compile(
+    r"\bhow\s+many\b.{0,30}\bpolicies\b|\b(?:count|number)\s+of\s+policies\b",
+    re.IGNORECASE,
+)
+_CLAIM_COUNT_QUERY = re.compile(
+    r"\bhow\s+many\b.{0,30}\bclaims?\b|"
+    r"\b(?:count|number)\s+of\s+claims?\b",
+    re.IGNORECASE,
+)
+_CLAIM_STATUS_QUERY = re.compile(
+    r"\bclaim\s+status\b|\bstatus\s+of\s+(?:the\s+)?claims?\b|"
+    r"\b(?:open|working|in\s+progress|paid|approved|under\s+review|review|closed|"
+    r"archived?|partial(?:ly)?\s+(?:paid|payment))\s+claims?\b|"
+    r"\bclaims?\b.{0,25}\b(?:open|working|in\s+progress|paid|approved|review|closed|"
+    r"archived?|partial(?:ly)?\s+(?:paid|payment))\b",
+    re.IGNORECASE,
+)
+_POLICYHOLDER_CLAIMS_QUERY = re.compile(
+    r"\b(?:any|made|filed|have|has)\b.{0,50}\bclaims?\b|\bclaims?\b.{0,50}\b"
+    r"(?:any|made|filed|under\s+(?:any|all)\s+(?:his|her|their|the user's?)\s+polic)",
+    re.IGNORECASE,
+)
+_POLICY_INSIGHT_QUERY = re.compile(
+    r"\b(policy\s+types?|optional\s+coverages?|optional\s+liabilit(?:y|ies)|"
+    r"claims?|payment\s+method|payment\s+mode|additional\s+insureds?)\b",
+    re.IGNORECASE,
+)
+_POLICYHOLDER_SUBJECT = re.compile(
+    r"\b(?:does|did|has|have)\s+([A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){1,3}?)"
+    r"\s+(?=(?:have|has|buy|bought|purchase|purchased|make|made|file|filed|"
+    r"select|selected|use|uses|used)\b)|"
+    r"^\s*([A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){1,3})\s+"
+    r"(?=(?:has|have|bought|purchased|selected|made|filed)\b)",
+    re.IGNORECASE,
+)
+_POLICY_STATUS_PATTERNS = (
+    ("PENDING_PAYMENT", re.compile(r"\bpending[\s_-]+payment\b", re.I)),
+    ("CANCELLED", re.compile(r"\bcancelled\b|\bcanceled\b", re.I)),
+    ("SUSPENDED", re.compile(r"\bsuspended\b", re.I)),
+    ("EXPIRED", re.compile(r"\bexpired\b|\bexpiration\b", re.I)),
+    ("ARCHIVE", re.compile(r"\barchived?\b", re.I)),
+    ("ACTIVE", re.compile(r"\bactive\b|\bin[\s-]+force\b|\binforce\b", re.I)),
+)
+_CLAIM_STATUS_PATTERNS = (
+    ("partial_payment", re.compile(r"\bpartial(?:ly)?[\s_-]+(?:paid|payment)\b", re.I)),
+    ("working", re.compile(r"\bworking\b|\bin[\s-]+progress\b", re.I)),
+    ("approved", re.compile(r"\bapproved\b", re.I)),
+    ("review", re.compile(r"\b(?:under\s+)?review\b", re.I)),
+    ("closed", re.compile(r"\bclosed\b", re.I)),
+    ("paid", re.compile(r"\bpaid\b", re.I)),
+    ("open", re.compile(r"\bopen\b", re.I)),
+    ("archive", re.compile(r"\barchived?\b", re.I)),
+)
+_PRODUCT_CATALOG_QUERY = re.compile(
+    r"\b(policy\s+types?|product\s+types?|coverage\s+options?|insurance\s+products?)\b",
+    re.IGNORECASE,
+)
+_PRODUCT_FORM_QUERY = re.compile(
+    r"\b(forms?|templates?|questionnaires?|application forms?|"
+    r"questions? on (?:the )?(?:form|application)|form questions?)\b|"
+    r"\bquestions?\b.{0,35}\b(?:in|on|used|asked|for)\b.{0,20}"
+    r"\b(?:form|template|questionnaire|application)\b",
+    re.IGNORECASE,
+)
+_NEW_QUOTE_INQUIRY = re.compile(
+    r"\b(get|create|start|request|prepare|need|want|possible|new)\b.{0,60}"
+    r"\b(quote|quotation)s?\b|\b(quote|quotation)s?\b.{0,50}\b(for|new|possible)\b",
+    re.IGNORECASE,
+)
+_QUOTE_CODE = re.compile(r"\b(?:Q|QT|QUOTE)[-_]?[A-Z0-9][A-Z0-9-]{2,}\b", re.IGNORECASE)
+_QUOTE_LOOKUP_QUERY = re.compile(
+    r"\b(my|our|his|her|their)\s+(quote|quotation)s?\b|"
+    r"\b(quote|quotation)s?\s+(for|with|number|code|id)\b|"
+    r"\b(my\s+)?(quote|quotation)s?\b.*\b(status|details?|premium|price|amount|valid|expire|expiry|latest|current|number|code)\b|"
+    r"\b(?:status|details?|premium|price|amount|valid|expire|expiry|latest|current)\b.*\b(my\s+)?(quote|quotation)s?\b",
+    re.IGNORECASE,
+)
+_QUOTE_FOLLOWUP_QUERY = re.compile(
+    r"\b(quote|quotation|premium|price|amount|coverage|valid|expire|expiry|"
+    r"status|estimate|estimated|cost|when|how much|that one|this one)\b",
+    re.IGNORECASE,
+)
+_ESTIMATE_QUERY = re.compile(
+    r"\b(estimate|estimated|how much|cost|premium|price|what will|would .* cost)\b",
+    re.IGNORECASE,
+)
 _JOKE_QUERY = re.compile(
     r"\b(?:joke|riddle|funny story|funny one|something funny)\b|\bmake me laugh\b",
     re.IGNORECASE,
@@ -97,7 +232,7 @@ _JOKE_QUERY = re.compile(
 _METADATA_QUERY_FILLER = re.compile(
     r"\b(?:give|me|only|also|please|show|tell|provide|share|what|is|are|the|a|an|"
     r"with|for|of|and|or|to|this|that|my|your|current|policy|declaration|amended|"
-    r"details|information|about|as|well)\b",
+    r"details|information|about|as|well|above|which|gave|you)\b",
     re.IGNORECASE,
 )
 _GREETING_QUERY = re.compile(
@@ -111,6 +246,107 @@ _CAPABILITY_QUERY = re.compile(
     r"what is your role|who are you|what is this (system|app|assistant))\b",
     re.IGNORECASE,
 )
+_NAME_LEADING_FILLER = {
+    "a",
+    "an",
+    "about",
+    "can",
+    "check",
+    "could",
+    "find",
+    "for",
+    "give",
+    "get",
+    "i",
+    "is",
+    "me",
+    "need",
+    "of",
+    "please",
+    "policy",
+    "show",
+    "tell",
+    "the",
+    "to",
+    "up",
+    "what",
+    "would",
+    "you",
+}
+
+
+def _policyholder_name_from_message(message: str) -> str | None:
+    """Extract a holder name from supported name phrases or a possessive question."""
+    holder_match = _POLICYHOLDER_NAME.search(message)
+    if holder_match:
+        return holder_match.group(1)
+    subject_match = _POLICYHOLDER_SUBJECT.search(message)
+    if subject_match:
+        return next(group for group in subject_match.groups() if group)
+    possessive_match = _POSSESSIVE_POLICYHOLDER_NAME.search(message)
+    if possessive_match is None:
+        return None
+    parts = possessive_match.group(1).split()
+    while parts and parts[0].casefold() in _NAME_LEADING_FILLER:
+        parts.pop(0)
+    return " ".join(parts) if len(parts) >= 2 else None
+
+
+def _requested_policy_year(message: str) -> int | None:
+    """Read an explicit policy year without mistaking a policy code or revision for it."""
+    normalized = _POLICY_CODE.sub(" ", message)
+    normalized = _REVISION_LABEL.sub(" ", normalized)
+    year_match = _POLICY_YEAR.search(normalized)
+    return int(year_match.group(1)) if year_match else None
+
+
+def _requested_policy_status(message: str) -> str | None:
+    """Map explicit policy status language to the management database enum."""
+    return next(
+        (status for status, pattern in _POLICY_STATUS_PATTERNS if pattern.search(message)),
+        None,
+    )
+
+
+def _requested_claim_status(message: str) -> str | None:
+    """Map explicit claim status language to the management database enum."""
+    return next(
+        (status for status, pattern in _CLAIM_STATUS_PATTERNS if pattern.search(message)),
+        None,
+    )
+
+
+def _claim_status_label(status: str | None) -> str:
+    """Format known claim status values without exposing enum spelling."""
+    labels = {
+        "partial_payment": "Partial payment",
+        "working": "Working",
+        "approved": "Approved",
+        "review": "Under review",
+        "closed": "Closed",
+        "paid": "Paid",
+        "open": "Open",
+        "archive": "Archived",
+    }
+    normalized = (status or "").casefold()
+    return labels.get(normalized, normalized.replace("_", " ").title() or "Unknown")
+
+
+def _selection_index(message: str) -> int | None:
+    """Return a zero-based numbered or ordinal clarification choice."""
+    numeric_match = _SELECTION_CHOICE.fullmatch(message)
+    if numeric_match:
+        return int(numeric_match.group(1)) - 1
+    ordinal_match = _ORDINAL_CHOICE.fullmatch(message)
+    if ordinal_match is None:
+        return None
+    return {
+        "first": 0,
+        "second": 1,
+        "third": 2,
+        "fourth": 3,
+        "fifth": 4,
+    }[ordinal_match.group(1).casefold()]
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +371,7 @@ class RagService:
         session: AsyncSession,
         embedding: EmbeddingService,
         policies: PolicyRepository,
+        products: ProductQuoteRepository,
         chunks: ChunkRepository,
         manuals: ManualDocumentRepository,
         statuses: VectorStatusRepository,
@@ -146,12 +383,97 @@ class RagService:
         self._session = session
         self._embedding = embedding
         self._policies = policies
+        self._products = products
         self._chunks = chunks
         self._manuals = manuals
         self._statuses = statuses
         self._settings = settings
         self._vision_provider = vision_provider
         self._vision_config = vision_config
+
+    @staticmethod
+    def _database_citation(source_type: str, source_id: UUID, label: str) -> dict[str, Any]:
+        """Create the minimal validated citation metadata for a database answer."""
+        return {
+            "citation_id": "C1",
+            "source_type": source_type,
+            "source_id": str(source_id),
+            "label": label,
+        }
+
+    @staticmethod
+    def _append_product_forms(
+        lines: list[str],
+        details: PolicyTypeDetails,
+    ) -> None:
+        """Add customer-safe form, question, and shared-template summaries."""
+        if details.forms:
+            lines.append("\n### Forms linked to this policy type")
+            for form in details.forms[:30]:
+                label = str(form.get("form_code") or form.get("form_type") or "Policy form")
+                parts = [label]
+                if form.get("description"):
+                    parts.append(str(form["description"]))
+                if form.get("linked_from") == "Optional coverage" and form.get("related_name"):
+                    parts.append(f"for {form['related_name']}")
+                if form.get("mandatory") is True:
+                    parts.append("required")
+                if form.get("version_date"):
+                    parts.append(f"version dated {form['version_date']:%m/%d/%Y}")
+                lines.append("- " + " — ".join(parts))
+        else:
+            lines.append("\nNo policy forms are linked to this policy type.")
+
+        type_labels = {
+            "pre_qualification": "Pre-qualification",
+            "quote": "Quote",
+            "both": "Quote and application",
+            "application": "Application",
+        }
+        grouped: dict[str, list[str]] = {}
+        for question in details.questions:
+            question_type = str(question.get("question_actual_type") or "")
+            label = type_labels.get(question_type, "Other")
+            text_value = question.get("question_text")
+            if not text_value:
+                continue
+            required = " (required)" if question.get("is_required") else ""
+            grouped.setdefault(label, []).append(f"{text_value}{required}")
+        if grouped:
+            lines.append("\n### Questions used in the forms")
+            for label, questions in grouped.items():
+                lines.append(f"\n**{label} questions:**")
+                lines.extend(f"- {question}" for question in questions[:30])
+        else:
+            lines.append("\nNo structured form questions are configured for this type.")
+
+        if details.templates:
+            lines.append("\n### Templates available to your role")
+            for template in details.templates:
+                label = str(template.get("name") or "Policy template")
+                if template.get("agency_name"):
+                    label += f" — {template['agency_name']}"
+                status_value = template.get("status")
+                status = (
+                    {1: "active", 2: "inactive", 3: "in progress", 4: "archived"}.get(
+                        status_value, "status not specified"
+                    )
+                    if isinstance(status_value, int)
+                    else "status not specified"
+                )
+                lines.append(f"- {label} ({status})")
+            template_questions: dict[str, list[str]] = {}
+            for row in details.template_questions:
+                question_text = row.get("question_text")
+                if question_text:
+                    template_questions.setdefault(
+                        str(row.get("template_name") or "Policy template"), []
+                    ).append(str(question_text))
+            for template_name, questions in template_questions.items():
+                lines.append(f"\nQuestions assigned to **{template_name}**:")
+                lines.extend(f"- {question}" for question in questions[:50])
+        else:
+            lines.append("\nNo shared templates are available to your role for this type.")
 
     async def close(self) -> None:
         """Release the per-request embedding provider client."""
@@ -202,15 +524,91 @@ class RagService:
                 conversational=True,
             )
 
+        context = conversation.policy_context or {}
         has_policy_selector = any((policy_id, revision_id, revision_label))
+        purchased_policy_type_question = bool(_POLICYHOLDER_TYPES_QUERY.search(message))
+        policy_quote_id_question = bool(
+            context.get("policy_id")
+            and re.search(r"\bquote\s+(?:id|number|no\.?|code)\b", message, re.I)
+        )
         has_personal_intent = (
             has_policy_selector
+            or purchased_policy_type_question
+            or policy_quote_id_question
             or bool(_PERSONAL_TERMS.search(message))
             or bool(_POLICY_CODE.search(message))
             or bool(_POLICYHOLDER_NAME.search(message))
             or bool(_requested_metadata_fields(message))
         )
         has_help_intent = bool(_HELP_TERMS.search(message))
+
+        product_pending = context.get("product_pending")
+        quote_followup = bool(
+            _QUOTE_CODE.search(message)
+            or _QUOTE_LOOKUP_QUERY.search(message)
+            or (context.get("selected_quote_id") and _QUOTE_FOLLOWUP_QUERY.search(message))
+        )
+        new_quote_inquiry = bool(_NEW_QUOTE_INQUIRY.search(message)) and not (
+            _QUOTE_CODE.search(message) or context.get("selected_quote_id")
+        )
+        policy_form_followup = (
+            bool(
+                context.get("policy_id")
+                and re.search(r"\b(this|that|selected|current)\s+policy\b", message, re.I)
+            )
+            or bool(
+                context.get("policy_id")
+                and _PRODUCT_FORM_QUERY.search(message)
+                and re.search(
+                    r"\b(its|their|that|this)\s+(?:policy\s+)?(?:form|template|questionnaire)\b",
+                    message,
+                    re.I,
+                )
+            )
+            or bool(
+                context.get("policy_id")
+                and _PRODUCT_FORM_QUERY.search(message)
+                and not _PRODUCT_CATALOG_QUERY.search(message)
+            )
+            or bool(
+                context.get("policy_id")
+                and _POLICY_TYPE_QUERY.search(message)
+                and not purchased_policy_type_question
+            )
+            or bool(
+                _policyholder_name_from_message(message) and re.search(r"\bpolicy\b", message, re.I)
+            )
+        )
+        if (
+            (
+                (_PRODUCT_CATALOG_QUERY.search(message) or _PRODUCT_FORM_QUERY.search(message))
+                and not purchased_policy_type_question
+                and not policy_quote_id_question
+                and not quote_followup
+                and not policy_form_followup
+            )
+            or new_quote_inquiry
+        ) or (isinstance(product_pending, dict) and product_pending.get("kind") == "policy_type"):
+            return await self._prepare_product_context(
+                message=message,
+                conversation=conversation,
+                user_id=user_id,
+            )
+        if (
+            (
+                _QUOTE_CODE.search(message)
+                or _QUOTE_LOOKUP_QUERY.search(message)
+                or (isinstance(product_pending, dict) and product_pending.get("kind") == "quote")
+                or (context.get("selected_quote_id") and _QUOTE_FOLLOWUP_QUERY.search(message))
+            )
+            and not policy_quote_id_question
+            and not (has_policy_selector and _REVISION_LABEL.search(message))
+        ):
+            return await self._prepare_quote_context(
+                message=message,
+                conversation=conversation,
+                user_id=user_id,
+            )
 
         if not has_personal_intent and not has_help_intent and _JOKE_QUERY.search(message):
             return RagContext(
@@ -260,6 +658,306 @@ class RagService:
                 history=history,
             )
         return await self._prepare_manual_context(message, history=history)
+
+    async def _prepare_product_context(
+        self, *, message: str, conversation: Conversation, user_id: str
+    ) -> RagContext:
+        """Answer active product catalog questions and request missing selections."""
+        uid = UUID(user_id)
+        identity = await self._policies.get_user_identity(uid)
+        if identity is None:
+            raise UnauthorizedError
+        state = conversation.policy_context or {}
+        pending = state.get("product_pending")
+        choice = _selection_index(message)
+        product_id = None
+        if isinstance(pending, dict) and pending.get("kind") == "policy_type":
+            ids = pending.get("ids", [])
+            if choice is None or not isinstance(ids, list) or choice >= len(ids):
+                return RagContext(
+                    "product", "", [], fallback="Please choose a listed policy type by number."
+                )
+            product_id = str(ids[choice])
+            message = str(pending.get("query") or message)
+            state["product_pending"] = None
+        elif state.get("selected_policy_type_id") and (
+            re.search(r"\b(this|that|same|it|its)\b", message, re.I)
+            or _ESTIMATE_QUERY.search(message)
+            or re.search(r"\b(the|those|same)\s+(forms?|templates?|questions?)\b", message, re.I)
+        ):
+            product_id = str(state["selected_policy_type_id"])
+        if product_id:
+            available = await self._products.find_policy_types(
+                search=None, user_type=identity.user_type, limit=50
+            )
+            products = [p for p in available if str(p.id) == product_id]
+        else:
+            search = re.sub(
+                r"\b(policy|policies|type|types|product|products|coverage|options?|what|which|is|are|the|a|for|about|tell|show|me|list|available|quote|quotation|premium|estimate|cost|price|will|would|my|this|that|form|forms|template|templates|question|questions|questionnaire|application|field|fields|used|asked|in|on|get|can|i|possible|new|start|want|need)\b",
+                " ",
+                message,
+                flags=re.I,
+            )
+            products = await self._products.find_policy_types(
+                search=" ".join(search.split()) or None, user_type=identity.user_type, limit=10
+            )
+        if not products:
+            return RagContext(
+                "product",
+                "",
+                [],
+                fallback=(
+                    "I couldn’t find that active policy type. What is its product name or "
+                    "insurance line?"
+                ),
+            )
+        if len(products) > 1:
+            state["product_pending"] = {
+                "kind": "policy_type",
+                "ids": [str(p.id) for p in products],
+                "query": message,
+            }
+            conversation.policy_context = state
+            await self._session.commit()
+            listing = "\n".join(
+                f"{i}. **{p.type_name}**{f' ({p.line})' if p.line else ''}"
+                for i, p in enumerate(products, 1)
+            )
+            return RagContext(
+                "product",
+                "",
+                [],
+                fallback=(
+                    f"I found a few matching policy types. Which one do you mean?\n\n{listing}"
+                ),
+            )
+        product = products[0]
+        state["selected_policy_type_id"] = str(product.id)
+        conversation.policy_context = state
+        await self._session.commit()
+        details = await self._products.get_policy_type_details(
+            policy_type_id=product.id, user_type=identity.user_type, user_id=uid
+        )
+        lines = [f"## {product.type_name}"]
+        if product.line:
+            lines.append(f"**Insurance line:** {product.line}")
+        if product.description:
+            lines.append(f"\n{product.description.strip()}")
+        status_label = {1: "active", 2: "inactive", 3: "in progress", 4: "archived"}.get(
+            product.status, "status not specified"
+        )
+        lines.append(f"**Status:** {status_label.title()}")
+        if product.status == 1:
+            lines.append("\nAvailable for new quotations.")
+        for title, rows, key in (
+            ("Coverage or rating sections", details.ratings, "rating_name"),
+            ("Optional coverages", details.optionals, "name"),
+        ):
+            values = [str(row[key]) for row in rows if row.get(key)]
+            if values:
+                lines.append(f"\n**{title}:**")
+                lines.extend(f"- {value}" for value in values[:20])
+                if len(values) > 20:
+                    lines.append(f"- And {len(values) - 20} more.")
+        quote_questions = [
+            question
+            for question in details.questions
+            if question.get("question_actual_type") in {"quote", "both", "pre_qualification"}
+        ]
+        if _PRODUCT_FORM_QUERY.search(message):
+            self._append_product_forms(lines, details)
+        elif (
+            _ESTIMATE_QUERY.search(message) or _NEW_QUOTE_INQUIRY.search(message)
+        ) and quote_questions:
+            lines.append(
+                "\n### To prepare a new estimate\n"
+                "Please provide the details below so the rating engine can calculate a price."
+            )
+            lines.extend(
+                f"- {row['question_text']}" + (" *(required)*" if row.get("is_required") else "")
+                for row in quote_questions
+                if row.get("question_text")
+            )
+        if details.agency_names and identity.user_type in {
+            SUPER_ADMIN,
+            MANAGEMENT_STAFF,
+            AGENCY_USER,
+        }:
+            lines.append("\n**Enabled agencies:**")
+            lines.extend(f"- {name}" for name in details.agency_names[:12])
+        return RagContext(
+            "product",
+            "",
+            [self._database_citation("policy_type_database", product.id, product.type_name)],
+            fallback="\n".join(lines),
+        )
+
+    async def _prepare_quote_context(
+        self, *, message: str, conversation: Conversation, user_id: str
+    ) -> RagContext:
+        """Find only role-visible quotations and report saved premium estimates."""
+        uid = UUID(user_id)
+        identity = await self._policies.get_user_identity(uid)
+        if identity is None:
+            raise UnauthorizedError
+        state = conversation.policy_context or {}
+        pending = state.get("product_pending")
+        quote_id = None
+        choice = _selection_index(message)
+        if isinstance(pending, dict) and pending.get("kind") == "quote":
+            ids = pending.get("ids", [])
+            if choice is None or not isinstance(ids, list) or choice >= len(ids):
+                return RagContext(
+                    "quote", "", [], fallback="Please choose a quotation by its number."
+                )
+            quote_id = UUID(str(ids[choice]))
+            state["product_pending"] = None
+        elif state.get("selected_quote_id"):
+            quote_id = UUID(str(state["selected_quote_id"]))
+        code = _QUOTE_CODE.search(message)
+        quote_reference = re.search(
+            r"\b(?:quote|quotation)\s+(?:number|no\.?|code|id)\s*[:#-]?\s*([A-Z0-9-]+)",
+            message,
+            re.I,
+        )
+        holder = _policyholder_name_from_message(message)
+        if holder is None:
+            holder_match = re.search(
+                r"\b(?:for|of)\s+([A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){1,3})"
+                r"(?=\s+(?:quote|quotation|premium|status|details?|policy)\b|[.!?,]|$)|"
+                r"^\s*([A-Z][\w'-]+\s+[A-Z][\w'-]+)(?=['’]s?\s+(?:quote|quotation)\b)",
+                message,
+                re.IGNORECASE,
+            )
+            if holder_match:
+                holder = next(group for group in holder_match.groups() if group)
+        search = code.group(0) if code else quote_reference.group(1) if quote_reference else holder
+        if (
+            quote_id is None
+            and search is None
+            and identity.user_type not in {POLICY_HOLDER, AGENCY_USER}
+            and not re.search(r"\b(my|mine|our)\b", message, re.I)
+        ):
+            return RagContext(
+                "quote", "", [], fallback="Which policyholder or quote number should I search for?"
+            )
+        quotes = await self._products.find_quotes(
+            user_id=uid,
+            user_type=identity.user_type,
+            search=search,
+            quote_id=quote_id,
+            year=_requested_policy_year(message),
+            limit=10,
+        )
+        if not quotes:
+            return RagContext(
+                "quote",
+                "",
+                [],
+                fallback=(
+                    "I couldn’t find a quotation in the records available to your account. "
+                    "Check the name or quote number."
+                ),
+            )
+        if len(quotes) > 1:
+            state["product_pending"] = {"kind": "quote", "ids": [str(q.id) for q in quotes]}
+            conversation.policy_context = state
+            await self._session.commit()
+            listing = "\n".join(
+                f"{i}. **{q.quote_code}** — "
+                f"{q.policy_type_name or 'Policy type not recorded'}"
+                f"{f', {q.policy_holder_name}' if q.policy_holder_name else ''}"
+                for i, q in enumerate(quotes, 1)
+            )
+            return RagContext(
+                "quote",
+                "",
+                [],
+                fallback=(
+                    f"I found several quotations you can access. Which one do you mean?"
+                    f"\n\n{listing}"
+                ),
+            )
+        quote = quotes[0]
+        if quote.policy_type_id and _PRODUCT_CATALOG_QUERY.search(message):
+            requested_type = re.sub(
+                r"\b(policy|policies|type|types|product|products|coverage|options?|"
+                r"what|which|is|are|the|a|for|about|tell|show|me|list|available|"
+                r"quote|quotation|premium|estimate|cost|price|will|would|my|this|that|"
+                r"take|with|if|i|could|can)\b",
+                " ",
+                message,
+                flags=re.I,
+            )
+            requested_type = " ".join(requested_type.split())
+            if requested_type:
+                matching_types = await self._products.find_policy_types(
+                    search=requested_type, user_type=identity.user_type, limit=10
+                )
+                if matching_types and all(
+                    item.type_name.casefold() != (quote.policy_type_name or "").casefold()
+                    for item in matching_types
+                ):
+                    return RagContext(
+                        "quote",
+                        "",
+                        [],
+                        fallback=(
+                            f"Quotation {quote.quote_code} is for "
+                            f"{quote.policy_type_name or 'a different policy type'}, not "
+                            f"{', '.join(item.type_name for item in matching_types[:3])}. "
+                            "I can estimate from the saved quotation for its linked policy "
+                            "type. A new type needs its own completed quote inputs."
+                        ),
+                    )
+        calc = await self._products.calculate_quote_snapshot(
+            quote=quote, user_id=uid, user_type=identity.user_type
+        )
+        premium = (
+            quote.premium
+            if quote.premium is not None
+            else (calc.premium if calc.component_count else None)
+        )
+        lines = [f"## Quotation `{quote.quote_code}`"]
+        if quote.policy_type_name:
+            lines.append(f"- **Policy type:** {quote.policy_type_name}")
+        quote_status = {
+            1: "Draft",
+            2: "Sent to customer",
+            3: "Rejected by customer",
+            4: "Application in review",
+            5: "Underwriter review",
+            6: "Rejected by underwriter",
+            7: "Approved by underwriter",
+            8: "Approved",
+            9: "Expired",
+            11: "Sent to agent",
+            12: "Approved by agent",
+        }.get(quote.status, f"Status {quote.status}")
+        lines.append(f"- **Status:** {quote_status}")
+        if quote.policy_holder_name and identity.user_type != POLICY_HOLDER:
+            lines.append(f"- **Policyholder:** {quote.policy_holder_name}")
+        if premium is not None:
+            lines.append("- **Saved premium estimate:** $" + format(premium, ",.2f"))
+        if quote.total_coverage is not None:
+            lines.append("- **Saved total coverage:** $" + format(quote.total_coverage, ",.2f"))
+        if quote.valid_until:
+            lines.append(f"- **Valid until:** {quote.valid_until}")
+        lines.append(
+            "\n> This saved estimate may change after underwriting and final policy terms."
+        )
+        state["selected_quote_id"] = str(quote.id)
+        state["selected_policy_type_id"] = (
+            str(quote.policy_type_id) if quote.policy_type_id else None
+        )
+        conversation.policy_context = state
+        await self._session.commit()
+        return RagContext(
+            "quote",
+            "",
+            [self._database_citation("quote_database", quote.id, quote.quote_code)],
+            fallback="\n".join(lines),
+        )
 
     async def _prepare_mixed_context(
         self,
@@ -316,8 +1014,7 @@ class RagService:
             not policy_context.prompt_context
             and policy_context.fallback
             and any(
-                item.get("source_type") == "policy_database"
-                for item in policy_context.citations
+                item.get("source_type") == "policy_database" for item in policy_context.citations
             )
         ):
             policy_context = RagContext(
@@ -416,11 +1113,113 @@ class RagService:
             raise UnauthorizedError
 
         code_match = _POLICY_CODE.search(message)
-        holder_match = _POLICYHOLDER_NAME.search(message)
+        holder_name = _policyholder_name_from_message(message)
+        policy_year = _requested_policy_year(message)
+        policy_status = _requested_policy_status(message)
+        active_only = policy_status == "ACTIVE" or bool(_ACTIVE_POLICY_REQUEST.search(message))
         context = conversation.policy_context or {}
         use_latest = bool(_LATEST_REQUEST.search(message))
         requested_policy_id = policy_id
-        if requested_policy_id is None and not code_match and not holder_match and not use_latest:
+        pending = context.get("pending_selection")
+        selected_document_ids: list[UUID] | None = None
+        if isinstance(pending, dict) and pending.get("kind") == "holder_choice":
+            choice = _selection_index(message)
+            candidate_ids = pending.get("holder_ids", [])
+            if choice is not None and isinstance(candidate_ids, list):
+                if 0 <= choice < len(candidate_ids):
+                    try:
+                        context["selected_holder_id"] = str(UUID(str(candidate_ids[choice])))
+                    except ValueError:
+                        context["selected_holder_id"] = None
+                    context["pending_selection"] = None
+                    conversation.policy_context = context
+                    await self._session.commit()
+                    message = str(pending.get("query") or "Tell me about this policyholder")
+                    code_match = _POLICY_CODE.search(message)
+                    holder_name = _policyholder_name_from_message(message)
+                    policy_year = _requested_policy_year(message)
+                    policy_status = _requested_policy_status(message)
+                    active_only = policy_status == "ACTIVE" or bool(
+                        _ACTIVE_POLICY_REQUEST.search(message)
+                    )
+                    use_latest = bool(_LATEST_REQUEST.search(message))
+                else:
+                    return RagContext(
+                        intent="personal",
+                        prompt_context="",
+                        citations=[],
+                        fallback="Please choose one of the listed policyholders by number.",
+                    )
+        if isinstance(pending, dict) and pending.get("kind") == "document":
+            choice = _selection_index(message)
+            candidate_ids = pending.get("document_ids", [])
+            if choice is not None and isinstance(candidate_ids, list):
+                if 0 <= choice < len(candidate_ids):
+                    try:
+                        selected_document_ids = [UUID(str(candidate_ids[choice]))]
+                    except ValueError:
+                        selected_document_ids = None
+                    if selected_document_ids is not None:
+                        context["pending_selection"] = None
+                        conversation.policy_context = context
+                        await self._session.commit()
+                        message = str(pending.get("query") or "Summarize this policy document")
+                else:
+                    return RagContext(
+                        intent="personal",
+                        prompt_context="",
+                        citations=[],
+                        fallback=(
+                            "Please choose one of the listed document numbers, such as 1 or 2."
+                        ),
+                    )
+        if isinstance(pending, dict) and pending.get("kind") == "holder":
+            holder_reply = message.strip()
+            if re.fullmatch(r"[\w'-]+(?:\s+[\w'-]+){1,3}", holder_reply):
+                message = f"policy for {holder_reply}. {pending.get('query', '')}"
+                context["pending_selection"] = None
+                conversation.policy_context = context
+                await self._session.commit()
+                code_match = _POLICY_CODE.search(message)
+                holder_name = _policyholder_name_from_message(message) or holder_reply
+                policy_year = _requested_policy_year(message)
+                policy_status = _requested_policy_status(message)
+                active_only = policy_status == "ACTIVE" or bool(
+                    _ACTIVE_POLICY_REQUEST.search(message)
+                )
+                use_latest = bool(_LATEST_REQUEST.search(message))
+        if isinstance(pending, dict) and pending.get("kind") == "policy":
+            choice = _selection_index(message)
+            if choice is not None:
+                candidate_ids = pending.get("policy_ids", [])
+                holder_ids = pending.get("holder_ids", [])
+                if isinstance(candidate_ids, list) and 0 <= choice < len(candidate_ids):
+                    try:
+                        requested_policy_id = UUID(str(candidate_ids[choice]))
+                    except ValueError:
+                        requested_policy_id = None
+                    if requested_policy_id is not None:
+                        context["pending_selection"] = None
+                        conversation.policy_context = context
+                        await self._session.commit()
+                        message = str(pending.get("query") or "Tell me about this policy")
+                        code_match = _POLICY_CODE.search(message)
+                        holder_name = _policyholder_name_from_message(message)
+                        policy_year = _requested_policy_year(message)
+                        policy_status = _requested_policy_status(message)
+                        active_only = policy_status == "ACTIVE" or bool(
+                            _ACTIVE_POLICY_REQUEST.search(message)
+                        )
+                        if isinstance(holder_ids, list) and choice < len(holder_ids):
+                            context["selected_holder_id"] = str(holder_ids[choice])
+                else:
+                    return RagContext(
+                        intent="personal",
+                        prompt_context="",
+                        citations=[],
+                        fallback="Please choose one of the listed policy numbers, such as 1 or 2.",
+                    )
+        if requested_policy_id is None and not code_match and not holder_name and not use_latest:
             try:
                 requested_policy_id = UUID(str(context.get("policy_id")))
             except (ValueError, TypeError):
@@ -430,9 +1229,23 @@ class RagService:
             identity.user_type == SUPER_ADMIN
             and requested_policy_id is None
             and not code_match
-            and not holder_match
-            and not use_latest
+            and not holder_name
         ):
+            conversation.policy_context = {
+                **context,
+                "pending_selection": {"kind": "holder", "query": message},
+            }
+            await self._session.commit()
+            if policy_year is not None or active_only or policy_status is not None:
+                return RagContext(
+                    intent="personal",
+                    prompt_context="",
+                    citations=[],
+                    fallback=(
+                        "Which policyholder should I check? A name is enough; I’ll narrow the "
+                        "matching policies by year and status, then ask you to choose if needed."
+                    ),
+                )
             return RagContext(
                 intent="personal",
                 prompt_context="",
@@ -444,54 +1257,329 @@ class RagService:
             )
 
         policy_code = code_match.group(0) if code_match else None
-        if holder_match:
-            matching_holders = await self._policies.find_policyholders_by_name(
-                holder_match.group(1)
-            )
-            matching_policies = []
-            for holder in matching_holders:
-                matched_policy = await self._policies.get_allowed_policy(
-                    user_id=user_uuid,
-                    user_type=identity.user_type,
-                    policy_id=requested_policy_id,
-                    policy_code=policy_code,
-                    policy_holder_id=holder.id,
-                )
-                if matched_policy is not None:
-                    matching_policies.append(matched_policy)
-            if len(matching_policies) > 1:
-                return RagContext(
-                    intent="personal",
-                    prompt_context="",
-                    citations=[],
-                    fallback=(
-                        "I found multiple policyholders with that name. Please include the "
-                        "policy code so I can select the right policy."
-                    ),
-                )
-            policy = matching_policies[0] if matching_policies else None
+        selected_holder = context.get("selected_holder_id") or context.get("policy_holder_id")
+        matching_holders: list[Any] = []
+        if context.get("selected_holder_id"):
+            try:
+                selected_holder_id = UUID(str(context["selected_holder_id"]))
+                holder_ids = [selected_holder_id]
+            except ValueError:
+                holder_ids = []
+        elif holder_name:
+            matching_holders = await self._policies.find_policyholders_by_name(holder_name)
+            holder_ids = [holder.id for holder in matching_holders]
+        elif selected_holder:
+            try:
+                holder_ids = [UUID(str(selected_holder))]
+            except ValueError:
+                holder_ids = []
+        elif identity.user_type == POLICY_HOLDER:
+            holder_ids = [user_uuid]
         else:
-            policy = await self._policies.get_allowed_policy(
+            holder_ids = [None]
+
+        holder_filter = None if None in holder_ids else holder_ids
+        list_policies = getattr(self._policies, "find_allowed_policies", None)
+        if callable(list_policies):
+            matching_policies = await list_policies(
                 user_id=user_uuid,
                 user_type=identity.user_type,
                 policy_id=requested_policy_id,
                 policy_code=policy_code,
+                policy_holder_ids=holder_filter,
+                policy_year=policy_year,
+                active_only=active_only,
+                policy_status=policy_status,
+                newest_first=use_latest and len(matching_holders) <= 1,
+                limit=21,
             )
-        if policy is None:
-            # An explicit new selector that fails must not leave an earlier policy
-            # selected for a later underspecified follow-up in the same conversation.
-            if policy_id is not None or code_match is not None or holder_match is not None:
-                conversation.policy_context = {}
-                await self._session.commit()
-            if holder_match:
+        else:
+            get_one_policy = getattr(self._policies, "get_allowed_policy", None)
+            matching_policy = (
+                await get_one_policy(
+                    user_id=user_uuid,
+                    user_type=identity.user_type,
+                    policy_id=requested_policy_id,
+                    policy_code=policy_code,
+                    policy_holder_id=holder_ids[0] if holder_ids else None,
+                )
+                if callable(get_one_policy)
+                else None
+            )
+            matching_policies = [matching_policy] if matching_policy is not None else []
+
+        matching_holder_ids = list(
+            dict.fromkeys(item.policy_holder_id for item in matching_policies)
+        )
+        if not (holder_name and len(matching_holder_ids) > 1):
+            if use_latest and len(matching_policies) > 1:
+                matching_policies = [max(matching_policies, key=lambda item: item.created_at)]
+            else:
+                ordinal_match = _ORDINAL_POLICY.search(message)
+                ordinal = {
+                    "first": 0,
+                    "second": 1,
+                    "third": 2,
+                    "fourth": 3,
+                    "fifth": 4,
+                }
+                if ordinal_match and ordinal[ordinal_match.group(1).casefold()] < len(
+                    matching_policies
+                ):
+                    matching_policies = [
+                        matching_policies[ordinal[ordinal_match.group(1).casefold()]]
+                    ]
+
+        if holder_name and len(matching_holder_ids) > 1:
+            holder_options: list[str] = []
+            for holder_id in matching_holder_ids[:5]:
+                holder_identity = await self._policies.get_user_identity(holder_id)
+                holder_policies = [
+                    item for item in matching_policies if item.policy_holder_id == holder_id
+                ]
+                holder_label = (
+                    holder_identity.names[0]
+                    if holder_identity and holder_identity.names
+                    else "Policyholder"
+                )
+                policy_labels = ", ".join(f"`{item.policy_code}`" for item in holder_policies[:3])
+                holder_options.append(
+                    f"{len(holder_options) + 1}. **{holder_label}** — "
+                    f"{len(holder_policies)} matching policies"
+                    + (f": {policy_labels}" if policy_labels else "")
+                )
+            conversation.policy_context = {
+                **context,
+                "pending_selection": {
+                    "kind": "holder_choice",
+                    "holder_ids": [str(item) for item in matching_holder_ids[:5]],
+                    "query": message,
+                },
+            }
+            await self._session.commit()
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[],
+                fallback=(
+                    "## Which policyholder do you mean?\n\n"
+                    + "\n".join(holder_options)
+                    + "\n\nReply with the number."
+                ),
+            )
+
+        portfolio_holder_id: UUID | None = None
+        if len(matching_holder_ids) == 1:
+            portfolio_holder_id = matching_holder_ids[0]
+        elif len(matching_holders) == 1:
+            portfolio_holder_id = matching_holders[0].id
+        elif identity.user_type == POLICY_HOLDER:
+            portfolio_holder_id = user_uuid
+        elif selected_holder:
+            try:
+                portfolio_holder_id = UUID(str(selected_holder))
+            except ValueError:
+                portfolio_holder_id = None
+
+        if portfolio_holder_id is not None and _POLICY_COUNT_QUERY.search(message):
+            count = await self._policies.count_allowed_policies(
+                user_id=user_uuid,
+                user_type=identity.user_type,
+                policy_holder_id=portfolio_holder_id,
+                policy_status=policy_status,
+            )
+            count_label = policy_status.replace("_", " ").title() if policy_status else "Purchased"
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[
+                    {
+                        "citation_id": "DB1",
+                        "source_type": "policy_database",
+                        "source_id": str(portfolio_holder_id),
+                        "fields": ["policy_count"],
+                    }
+                ],
+                fallback=(
+                    f"**{count_label} policies:** {count}\n\n"
+                    "Counted from the policy records available to this account."
+                ),
+            )
+
+        claims_across_portfolio = bool(
+            _POLICYHOLDER_CLAIMS_QUERY.search(message)
+            or _CLAIM_COUNT_QUERY.search(message)
+            or _CLAIM_STATUS_QUERY.search(message)
+        ) and (
+            bool(re.search(r"\b(?:any|all|their|his|her|user's|users)\s+polic", message, re.I))
+            or bool(_POSSESSIVE_POLICYHOLDER_NAME.search(message))
+        )
+        if portfolio_holder_id is not None and claims_across_portfolio:
+            claim_status = _requested_claim_status(message)
+            if _CLAIM_STATUS_QUERY.search(message) and not _CLAIM_COUNT_QUERY.search(message):
+                claims = await self._policies.get_policyholder_claims(
+                    user_id=user_uuid,
+                    user_type=identity.user_type,
+                    policy_holder_id=portfolio_holder_id,
+                    claim_status=claim_status,
+                )
+                if claims:
+                    details = [
+                        f"- **{item.claim_code or 'Claim'}** · Policy `{item.policy_code}` · "
+                        f"**{_claim_status_label(item.status)}**"
+                        + (f" · {item.claim_type.title()} claim" if item.claim_type else "")
+                        for item in claims[:10]
+                    ]
+                    answer = "### Claims across the policies I can access\n\n" + "\n".join(details)
+                elif claim_status:
+                    answer = (
+                        f"I found no {_claim_status_label(claim_status).lower()} claims "
+                        "across the policies I can access for this user."
+                    )
+                else:
+                    answer = "I found no claims across the policies I can access for this user."
+                return RagContext(
+                    intent="personal",
+                    prompt_context="",
+                    citations=[
+                        {
+                            "citation_id": "DB1",
+                            "source_type": "policy_database",
+                            "source_id": str(portfolio_holder_id),
+                            "fields": ["claim_status"],
+                        }
+                    ],
+                    fallback=answer,
+                )
+            count = await self._policies.count_policyholder_claims(
+                user_id=user_uuid,
+                user_type=identity.user_type,
+                policy_holder_id=portfolio_holder_id,
+                claim_status=claim_status,
+            )
+            claim_label = f"{_claim_status_label(claim_status)} " if claim_status else ""
+            answer = (
+                f"**{claim_label}claims:** {count} across the policies available to this account."
+                if count
+                else f"**No {claim_label.lower()}claims found** across the policies "
+                "available to this account."
+            )
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[
+                    {
+                        "citation_id": "DB1",
+                        "source_type": "policy_database",
+                        "source_id": str(portfolio_holder_id),
+                        "fields": ["claim_count"],
+                    }
+                ],
+                fallback=answer,
+            )
+
+        if portfolio_holder_id is not None and _POLICYHOLDER_TYPES_QUERY.search(message):
+            types = await self._policies.get_policyholder_policy_types(
+                user_id=user_uuid,
+                user_type=identity.user_type,
+                policy_holder_id=portfolio_holder_id,
+            )
+            if not types:
+                answer = (
+                    "No purchased policies were found in the records available to this account."
+                )
+            else:
+                answer = "### Purchased policy types\n\n" + "\n".join(
+                    f"- **{type_name or 'Type not recorded'}** — `{policy_code}`"
+                    + (f" · {status.replace('_', ' ').title()}" if status else "")
+                    for policy_code, type_name, status in types
+                )
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[
+                    {
+                        "citation_id": "DB1",
+                        "source_type": "policy_database",
+                        "source_id": str(portfolio_holder_id),
+                        "fields": ["policy_types"],
+                    }
+                ],
+                fallback=answer,
+            )
+
+        if len(matching_policies) > 1 and requested_policy_id is None and policy_code is None:
+            shown = matching_policies[:5]
+            labels: list[str] = []
+            holder_labels: list[str] = []
+            for matched_policy in shown:
+                holder_identity = await self._policies.get_user_identity(
+                    matched_policy.policy_holder_id
+                )
+                holder_labels.append(str(matched_policy.policy_holder_id))
+                holder_name_label = (
+                    holder_identity.names[0]
+                    if holder_identity and holder_identity.names
+                    else "Policyholder"
+                )
+                start = (
+                    matched_policy.effective_date.strftime("%m/%d/%Y")
+                    if matched_policy.effective_date
+                    else "date unavailable"
+                )
+                end = (
+                    matched_policy.expiry_date.strftime("%m/%d/%Y")
+                    if matched_policy.expiry_date
+                    else "date unavailable"
+                )
+                state = matched_policy.status or "Unknown status"
+                labels.append(
+                    f"{len(labels) + 1}. **{matched_policy.policy_code}** — "
+                    f"**{holder_name_label}** · **{state.replace('_', ' ').title()}** · "
+                    f"{start}–{end}"
+                )
+            query = message
+            if len(matching_policies) > len(shown):
+                tail = "I found more matches. Add a year or status to narrow the list."
+            else:
+                tail = "Which one should I use? Reply with its number."
+            conversation.policy_context = {
+                **context,
+                "pending_selection": {
+                    "kind": "policy",
+                    "policy_ids": [str(item.id) for item in shown],
+                    "holder_ids": holder_labels,
+                    "query": query,
+                },
+            }
+            await self._session.commit()
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[],
+                fallback=(
+                    "## I found several matching policies\n\n" + "\n".join(labels) + "\n\n" + tail
+                ),
+            )
+
+        if not matching_policies:
+            conversation.policy_context = {}
+            await self._session.commit()
+            if holder_name:
                 clarification = (
-                    f"I couldn’t find a policy I can access for {holder_match.group(1)}. Could "
-                    "you share the policy ID or another reference?"
+                    f"I couldn’t find an accessible policy for {holder_name}. Could you try a "
+                    "different spelling or add another clue, such as a year, policy code, or "
+                    "policy ID?"
+                )
+            elif policy_year is not None or active_only:
+                clarification = (
+                    "I couldn’t find an accessible policy matching those filters. Could you "
+                    "share the policyholder’s name or another clue?"
                 )
             else:
                 clarification = (
-                    "I couldn’t find a policy I can access from those details. Could you share "
-                    "the policy ID or the policyholder’s full name?"
+                    "I couldn’t find an accessible policy from those details. Could you share "
+                    "the policyholder’s name or another reference?"
                 )
             return RagContext(
                 intent="personal",
@@ -499,6 +1587,12 @@ class RagService:
                 citations=[],
                 fallback=clarification,
             )
+
+        policy = matching_policies[0]
+        policy_holder_id = policy.policy_holder_id
+        if holder_name and len(matching_holders) > 1 and len(matching_policies) == 1:
+            policy_holder_id = matching_policies[0].policy_holder_id
+        context["selected_holder_id"] = str(policy_holder_id)
 
         policyholder_identity = await self._policies.get_user_identity(policy.policy_holder_id)
         redact_names = tuple(
@@ -541,10 +1635,152 @@ class RagService:
             "policy_id": str(policy.id),
             "policy_code": policy.policy_code,
             "policy_holder_id": str(policy.policy_holder_id),
+            "selected_holder_id": str(policy.policy_holder_id),
             "revision_id": str(revision.id),
             "revision_label": revision.revision_label,
         }
         await self._session.commit()
+
+        if _POLICY_INSIGHT_QUERY.search(message) or _PRODUCT_FORM_QUERY.search(message):
+            insights = await self._policies.get_policy_insights(
+                policy_id=policy.id,
+                revision_id=revision.id,
+                user_type=identity.user_type,
+            )
+            if insights is not None:
+                if _PRODUCT_FORM_QUERY.search(message):
+                    if insights.policy_type_id is None:
+                        answer = "I couldn’t verify which policy type is linked to this policy."
+                    else:
+                        product_details = await self._products.get_policy_type_details(
+                            policy_type_id=insights.policy_type_id,
+                            user_type=identity.user_type,
+                            user_id=user_uuid,
+                        )
+                        form_lines = [f"## Forms and questions for `{policy.policy_code}`"]
+                        self._append_product_forms(form_lines, product_details)
+                        answer = "\n".join(form_lines)
+                elif re.search(r"\boptional\s+liabilit", message, re.I):
+                    selected_options = [
+                        (name, description, optional_type)
+                        for name, description, optional_type in insights.optional_coverages
+                        if "liabil" in (optional_type or "").casefold()
+                        or "liabil" in name.casefold()
+                        or "liabil" in (description or "").casefold()
+                    ]
+                    answer = (
+                        f"### Optional liability coverages on `{policy.policy_code}`\n\n"
+                        + "\n".join(
+                            f"- **{name}** — {description}" if description else f"- **{name}**"
+                            for name, description, _ in selected_options
+                        )
+                        if selected_options
+                        else (
+                            f"No optional liability coverages are recorded on "
+                            f"`{policy.policy_code}`."
+                        )
+                    )
+                elif re.search(r"\boptional\s+coverages?\b|\bendorsements?\b", message, re.I):
+                    selected_options = list(insights.optional_coverages)
+                    answer = (
+                        f"### Optional coverages on `{policy.policy_code}`\n\n"
+                        + "\n".join(
+                            f"- **{name}** — {description}" if description else f"- **{name}**"
+                            for name, description, _ in selected_options
+                        )
+                        if selected_options
+                        else f"No optional coverages are recorded on `{policy.policy_code}`."
+                    )
+                elif re.search(r"\bpayment\s+(?:method|mode)\b", message, re.I):
+                    if insights.payment_method:
+                        answer = (
+                            f"**Payment method on `{policy.policy_code}`:** "
+                            f"{insights.payment_method}."
+                        )
+                    elif insights.payment_mode:
+                        answer = (
+                            f"**Payment mode on `{policy.policy_code}`:** {insights.payment_mode}."
+                        )
+                    else:
+                        answer = f"No payment method is recorded on `{policy.policy_code}`."
+                elif re.search(r"\badditional\s+insured", message, re.I):
+                    number = insights.additional_insured_count
+                    answer = f"**Additional insureds on `{policy.policy_code}`:** {number}"
+                elif re.search(r"\bclaims?\b", message, re.I):
+                    if _CLAIM_STATUS_QUERY.search(message) and not _CLAIM_COUNT_QUERY.search(
+                        message
+                    ):
+                        claim_status = _requested_claim_status(message)
+                        claims = await self._policies.get_policy_claims(
+                            policy_id=policy.id,
+                            claim_status=claim_status,
+                        )
+                        if claims:
+                            details = [
+                                f"- **{item.claim_code or 'Claim'}** — "
+                                f"**{_claim_status_label(item.status)}**"
+                                + (f" · {item.claim_type.title()} claim" if item.claim_type else "")
+                                for item in claims[:10]
+                            ]
+                            answer = f"### Claims on `{policy.policy_code}`\n\n" + "\n".join(
+                                details
+                            )
+                        elif claim_status:
+                            answer = (
+                                f"No {_claim_status_label(claim_status).lower()} claims were found "
+                                f"on `{policy.policy_code}`."
+                            )
+                        else:
+                            answer = f"I found no claims on policy {policy.policy_code}."
+                    else:
+                        claim_status = _requested_claim_status(message)
+                        number = (
+                            len(
+                                await self._policies.get_policy_claims(
+                                    policy_id=policy.id,
+                                    claim_status=claim_status,
+                                )
+                            )
+                            if claim_status
+                            else insights.claim_count
+                        )
+                        claim_heading = (
+                            f"{_claim_status_label(claim_status)} claims"
+                            if claim_status
+                            else "Claims"
+                        )
+                        answer = (
+                            f"**{claim_heading} on `{policy.policy_code}`:** {number}"
+                            if number
+                            else f"No claims are recorded on `{policy.policy_code}`."
+                        )
+                elif _POLICY_TYPE_QUERY.search(message):
+                    answer = (
+                        f"**Policy type for `{policy.policy_code}`:** {insights.policy_type}"
+                        if insights.policy_type
+                        else f"I couldn’t verify the policy type for `{policy.policy_code}`."
+                    )
+                else:
+                    answer = ""
+                if answer:
+                    return RagContext(
+                        intent="personal",
+                        prompt_context="",
+                        citations=[
+                            {
+                                "citation_id": "DB1",
+                                "source_type": "policy_database",
+                                "source_id": str(policy.id),
+                                "policy_id": str(policy.id),
+                                "policy_code": policy.policy_code,
+                                "revision_id": str(revision.id),
+                                "revision_label": revision.revision_label,
+                                "fields": ["policy_insights"],
+                            }
+                        ],
+                        fallback=answer,
+                        redact_values=(*redact_names, policy.policy_code),
+                    )
 
         retrieval_query = self._contextual_retrieval_query(
             message,
@@ -565,7 +1801,7 @@ class RagService:
             if metadata_answer is not None and metadata is not None:
                 if _POLICY_TYPE_QUERY.search(message):
                     metadata_answer += (
-                        "\nPolicy type: I couldn’t verify this from the policy record "
+                        "\n- **Policy type:** I couldn’t verify this from the policy record "
                         "available to me."
                     )
                 return RagContext(
@@ -597,6 +1833,74 @@ class RagService:
             policy_id=policy.id,
             revision_id=revision.id,
         )
+        if selected_document_ids is not None:
+            documents = [item for item in documents if item.id in selected_document_ids]
+        requested_document_kind = next(
+            (kind for kind, pattern in _DOCUMENT_KINDS.items() if pattern.search(message)),
+            None,
+        )
+        if requested_document_kind is not None and selected_document_ids is None:
+            matching_documents = [
+                item
+                for item in documents
+                if requested_document_kind
+                in " ".join(value for value in (item.doc_code, item.name) if value).casefold()
+            ]
+            if len(matching_documents) > 1:
+                shown_documents = matching_documents[:5]
+                labels = [
+                    f"{index}. {item.doc_code or requested_document_kind.title()} — {item.name}"
+                    for index, item in enumerate(shown_documents, start=1)
+                ]
+                conversation.policy_context = {
+                    **conversation.policy_context,
+                    "pending_selection": {
+                        "kind": "document",
+                        "document_ids": [str(item.id) for item in shown_documents],
+                        "query": message,
+                    },
+                }
+                await self._session.commit()
+                return RagContext(
+                    intent="personal",
+                    prompt_context="",
+                    citations=[],
+                    fallback=(
+                        f"I found several {requested_document_kind}s for this policy revision:\n"
+                        + "\n".join(labels)
+                        + "\nWhich one should I use? Reply with its number."
+                    ),
+                )
+            if matching_documents:
+                documents = matching_documents
+            else:
+                available = [
+                    f"{item.doc_code or 'document'} — {item.name}" for item in documents[:5]
+                ]
+                suffix = (
+                    " Available files: " + "; ".join(available)
+                    if available
+                    else " No visible files are attached to this revision."
+                )
+                return self._include_policy_identity(
+                    RagContext(
+                        intent="personal",
+                        prompt_context="",
+                        citations=[],
+                        fallback=(
+                            f"I couldn’t find a visible {requested_document_kind} for this "
+                            f"policy revision.{suffix}"
+                        ),
+                        redact_values=(*redact_names, policy.policy_code),
+                    ),
+                    policy=policy,
+                    revision_id=revision.id,
+                    revision_label=revision.revision_label,
+                    policyholder_name=(
+                        policyholder_identity.names[0] if policyholder_identity else None
+                    ),
+                    metadata=metadata,
+                )
         if not documents:
             return self._include_policy_identity(
                 RagContext(
@@ -645,7 +1949,7 @@ class RagService:
                 )
 
         if not indexable_documents:
-            context = RagContext(
+            rag_context = RagContext(
                 intent="personal",
                 prompt_context="",
                 citations=[],
@@ -657,7 +1961,7 @@ class RagService:
                 redact_values=(*redact_names, policy.policy_code),
             )
             return self._include_policy_identity(
-                context,
+                rag_context,
                 policy=policy,
                 revision_id=revision.id,
                 revision_label=revision.revision_label,
@@ -741,6 +2045,7 @@ class RagService:
             facts.append(f"Revision: {revision_label}")
             fields.append("revision")
         if metadata is not None:
+
             def format_date(value: datetime | None) -> str | None:
                 return value.strftime("%m/%d/%Y") if value is not None else None
 
@@ -754,9 +2059,12 @@ class RagService:
             if metadata.total_premium is not None:
                 facts.append(f"Total property premium: ${metadata.total_premium:,.2f}")
                 fields.append("total_property_premium")
-            current_state = metadata.current_state or metadata.status
+            if metadata.status:
+                facts.append(f"Policy status: {metadata.status.replace('_', ' ').title()}")
+                fields.append("policy_status")
+            current_state = metadata.current_state
             if current_state:
-                facts.append(f"Current state: {current_state.replace('_', ' ').title()}")
+                facts.append(f"Policy lifecycle: {current_state.replace('_', ' ').title()}")
                 fields.append("current_state")
 
         def shift_citation(match: re.Match[str]) -> str:
@@ -813,11 +2121,7 @@ class RagService:
             return message
 
         prior_turns = history
-        if (
-            prior_turns
-            and prior_turns[-1].role == "user"
-            and prior_turns[-1].content == message
-        ):
+        if prior_turns and prior_turns[-1].role == "user" and prior_turns[-1].content == message:
             prior_turns = prior_turns[:-1]
 
         pending_user: str | None = None
@@ -834,10 +2138,9 @@ class RagService:
                 if policy_id is None:
                     source_matches = citation.get("source_type") == "manual_document"
                 else:
-                    source_matches = (
-                        citation.get("policy_id") == str(policy_id)
-                        and citation.get("revision_id") == str(revision_id)
-                    )
+                    source_matches = citation.get("policy_id") == str(policy_id) and citation.get(
+                        "revision_id"
+                    ) == str(revision_id)
                 if source_matches:
                     break
             if item.intent == intent and source_matches and pending_user:
@@ -1269,7 +2572,12 @@ def _requested_metadata_fields(message: str) -> tuple[str, ...]:
     remainder = message
     for pattern in _POLICY_METADATA_FIELDS.values():
         remainder = pattern.sub(" ", remainder)
-    for pattern in (_POLICYHOLDER_NAME, _POLICY_CODE, _REVISION_LABEL):
+    for pattern in (
+        _POLICYHOLDER_NAME,
+        _POSSESSIVE_POLICYHOLDER_NAME,
+        _POLICY_CODE,
+        _REVISION_LABEL,
+    ):
         remainder = pattern.sub(" ", remainder)
     remainder = _POLICY_TYPE_QUERY.sub(" ", remainder)
     remainder = _METADATA_QUERY_FILLER.sub(" ", remainder)
@@ -1290,15 +2598,17 @@ def _format_policy_metadata(
             return None
         return value.strftime("%m/%d/%Y")
 
-    current_state = metadata.current_state or metadata.status
+    current_state = metadata.current_state
     values: dict[str, str | None] = {
         "policy_id": metadata.policy_code,
+        "quote_id": str(metadata.quote_id) if metadata.quote_id else None,
         "effective_dates": (
             f"{format_date(metadata.effective_date)} – {format_date(metadata.expiration_date)}"
             if metadata.effective_date is not None and metadata.expiration_date is not None
             else None
         ),
         "revision": metadata.revision_label,
+        "policy_status": (metadata.status.replace("_", " ").title() if metadata.status else None),
         "current_state": current_state.replace("_", " ").title() if current_state else None,
         "total_property_premium": (
             f"${metadata.total_premium:,.2f}" if metadata.total_premium is not None else None
@@ -1309,12 +2619,14 @@ def _format_policy_metadata(
 
     labels = {
         "policy_id": "Policy ID",
+        "quote_id": "Quote ID",
         "effective_dates": "Effective dates",
         "revision": "Revision",
+        "policy_status": "Policy status",
         "current_state": "Current state",
         "total_property_premium": "Total Property Premium",
     }
-    return "\n".join(f"{labels[field]}: {values[field]}" for field in fields)
+    return "\n".join(f"- **{labels[field]}:** {values[field]}" for field in fields)
 
 
 def _redact_retrieval_query(

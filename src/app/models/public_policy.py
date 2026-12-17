@@ -54,6 +54,7 @@ class PublicPolicyRevision(Base):
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     policy_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     policy_term_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    quote_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
     revision_label: Mapped[str | None] = mapped_column(String)
     end_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     policy_payment: Mapped[bool] = mapped_column(Boolean, nullable=False)
