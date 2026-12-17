@@ -77,6 +77,23 @@ class ClaimSummary:
     policy_code: str
 
 
+@dataclass(frozen=True, slots=True)
+class AgentPolicyCommission:
+    """Commission report fields for one agent-assigned policy."""
+
+    agent_id: UUID
+    agent_name: str
+    producer_number: str | None
+    agency_name: str | None
+    policy_code: str
+    policy_type: str | None
+    effective_date: datetime | None
+    commissionable_amount: Decimal
+    commission_type: str | None
+    commission_value: Decimal | None
+    commission_amount: Decimal
+
+
 class PolicyRepository:
     """Encapsulate read-only policy access checks and declaration resolution."""
 
@@ -354,6 +371,173 @@ class PolicyRepository:
             (row["policy_code"], row["type_name"], row["policy_status"])
             for row in result.mappings().all()
         ]
+
+    async def find_agent_policy_commissions(
+        self,
+        *,
+        user_type: str,
+        agent_name: str | None = None,
+        agent_user_id: UUID | None = None,
+        policy_code: str | None = None,
+        created_year: int | None = None,
+        limit: int = 30,
+    ) -> list[AgentPolicyCommission]:
+        """Read report-equivalent commission totals for super-admin agent lookups only."""
+        if user_type != SUPER_ADMIN or (agent_name is None and agent_user_id is None and policy_code is None):
+            return []
+
+        params: dict[str, object] = {
+            "agent_name": agent_name,
+            "agent_search": f"%{agent_name.strip()}%" if agent_name else None,
+            "agent_user_id": agent_user_id,
+            "policy_code": policy_code,
+            "created_year": created_year,
+            "limit": max(1, min(limit, 50)),
+        }
+        result = await self._session.execute(
+            text(
+                "WITH RECURSIVE matched_policies AS ("
+                " SELECT policy.id AS policy_id, policy.policy_code, policy.created_at, "
+                " policy.effective_date, policy.total_premium, policy.agency_id, "
+                " staff.user_id AS agent_user_id, "
+                " COALESCE(agent_user.name, concat_ws(' ', agent_user.first_name, "
+                " agent_user.last_name)) AS agent_name, "
+                " agent_agency.agency_code AS producer_number, "
+                " policy_agency.name AS agency_name, product.id AS policy_type_id, "
+                " product.type_name AS policy_type "
+                " FROM public.policies policy "
+                " JOIN public.agency_staffs staff ON staff.id = policy.agent_id "
+                "  AND staff.deleted_at IS NULL "
+                " JOIN public.users agent_user ON agent_user.id = staff.user_id "
+                "  AND agent_user.deleted_at IS NULL "
+                " LEFT JOIN public.agencies agent_agency ON agent_agency.id = staff.agency_id "
+                "  AND agent_agency.deleted_at IS NULL "
+                " LEFT JOIN public.agencies policy_agency ON policy_agency.id = policy.agency_id "
+                "  AND policy_agency.deleted_at IS NULL "
+                " JOIN public.quotes quote ON quote.id = policy.quote_id "
+                "  AND quote.deleted_at IS NULL "
+                " JOIN public.policy_types product ON product.id = quote.policy_type_id "
+                "  AND product.deleted_at IS NULL "
+                " WHERE policy.deleted_at IS NULL "
+                "  AND (:agent_name IS NULL OR "
+                "   LOWER(COALESCE(agent_user.name, concat_ws(' ', agent_user.first_name, "
+                "    agent_user.last_name))) LIKE LOWER(:agent_search)) "
+                "  AND (:agent_user_id IS NULL OR staff.user_id = :agent_user_id) "
+                "  AND (:policy_code IS NULL OR policy.policy_code ILIKE :policy_code) "
+                "  AND (:created_year IS NULL OR EXTRACT(YEAR FROM policy.created_at) = :created_year) "
+                " ORDER BY policy.policy_code "
+                " LIMIT :limit"
+                "), "
+                "type_lineage(policy_id, policy_type_id, ancestor_id, parent_id, path) AS ("
+                " SELECT matched.policy_id, product.id, product.id, product.parent_id, "
+                "  ARRAY[product.id] FROM matched_policies matched "
+                " JOIN public.policy_types product ON product.id = matched.policy_type_id "
+                " UNION ALL "
+                " SELECT lineage.policy_id, lineage.policy_type_id, parent.id, parent.parent_id, "
+                "  lineage.path || parent.id "
+                " FROM type_lineage lineage "
+                " JOIN public.policy_types parent ON parent.id = lineage.parent_id "
+                " WHERE NOT parent.id = ANY(lineage.path)"
+                "), root_types AS ("
+                " SELECT DISTINCT ON (policy_id) policy_id, ancestor_id AS root_policy_type_id "
+                " FROM type_lineage WHERE parent_id IS NULL ORDER BY policy_id, cardinality(path) DESC"
+                "), revision_rows AS ("
+                " SELECT revision.policy_id, revision.quote_id, revision.revision_label, "
+                "  COUNT(*) OVER (PARTITION BY revision.policy_id) AS revision_count, "
+                "  ROW_NUMBER() OVER (PARTITION BY revision.policy_id ORDER BY "
+                "   COALESCE(NULLIF(regexp_replace(COALESCE(revision.revision_label, ''), "
+                "    '[^0-9]', '', 'g'), '')::INTEGER, 0), revision.created_at, revision.id) "
+                "   AS revision_rank "
+                " FROM public.policy_revisions revision "
+                " JOIN matched_policies matched ON matched.policy_id = revision.policy_id "
+                " WHERE revision.deleted_at IS NULL"
+                "), base_premium AS ("
+                " SELECT matched.policy_id, COALESCE("
+                "  CASE WHEN revisions.revision_count > 1 THEN first_quote.premium END, "
+                "  matched.total_premium, 0) AS base_premium, "
+                "  COALESCE(revisions.revision_count, 0) AS revision_count "
+                " FROM matched_policies matched "
+                " LEFT JOIN revision_rows revisions ON revisions.policy_id = matched.policy_id "
+                "  AND revisions.revision_rank = 1 "
+                " LEFT JOIN public.quotes first_quote ON first_quote.id = revisions.quote_id "
+                "  AND first_quote.deleted_at IS NULL"
+                "), premium_deltas AS ("
+                " SELECT bill.policy_id, ARRAY_AGG("
+                "  CASE WHEN bill.bill_type = '0' THEN COALESCE(amount.total, 0) "
+                "   WHEN bill.bill_type = '1' AND ap_bill.ap_type = 'REFUND' "
+                "    THEN -COALESCE(amount.total, 0) END ORDER BY bill.created_at) "
+                "  FILTER (WHERE bill.bill_type = '0' OR "
+                "   (bill.bill_type = '1' AND ap_bill.ap_type = 'REFUND')) AS deltas "
+                " FROM public.billing_records bill "
+                " JOIN base_premium base ON base.policy_id = bill.policy_id "
+                "  AND base.revision_count > 1 "
+                " LEFT JOIN public.billing_record_amounts amount "
+                "  ON amount.billing_record_id = bill.id AND amount.deleted_at IS NULL "
+                " LEFT JOIN public.bills ap_bill ON ap_bill.billing_record_id = bill.id "
+                "  AND ap_bill.deleted_at IS NULL "
+                " WHERE bill.deleted_at IS NULL AND bill.status = 2 "
+                "  AND bill.bill_origin IN (4, 5, 6) "
+                " GROUP BY bill.policy_id"
+                ") "
+                "SELECT matched.policy_id, matched.agent_user_id, matched.agent_name, "
+                " matched.producer_number, matched.agency_name, matched.policy_code, "
+                " matched.policy_type, matched.effective_date, base.base_premium, "
+                " base.revision_count, commission.commission_type, commission.commission_value, "
+                " COALESCE(deltas.deltas, ARRAY[]::NUMERIC[]) AS premium_deltas "
+                "FROM matched_policies matched "
+                "JOIN base_premium base ON base.policy_id = matched.policy_id "
+                "LEFT JOIN root_types root ON root.policy_id = matched.policy_id "
+                "LEFT JOIN LATERAL ("
+                " SELECT rule.commission_type, rule.commission_value "
+                " FROM public.policy_type_agencies rule "
+                " WHERE rule.agency_id = matched.agency_id "
+                "  AND rule.policy_type_id = root.root_policy_type_id "
+                "  AND rule.deleted_at IS NULL "
+                " ORDER BY rule.updated_at DESC, rule.created_at DESC LIMIT 1"
+                ") commission ON TRUE "
+                "LEFT JOIN premium_deltas deltas ON deltas.policy_id = matched.policy_id "
+                "ORDER BY matched.policy_code"
+            ),
+            params,
+        )
+        rows = result.mappings().all()
+        commissions: list[AgentPolicyCommission] = []
+        for row in rows:
+            commission_value = (
+                Decimal(str(row["commission_value"]))
+                if row["commission_value"] is not None
+                else None
+            )
+            base_premium = Decimal(str(row["base_premium"] or 0))
+            deltas = [Decimal(str(value or 0)) for value in row["premium_deltas"] or []]
+            commissionable_amount = base_premium + sum(deltas, Decimal("0"))
+            if commission_value is None:
+                commission_amount = Decimal("0")
+            elif row["commission_type"] == "FLAT":
+                commission_amount = commission_value
+            elif row["commission_type"] == "PERCENTAGE":
+                commission_amount = (
+                    base_premium * commission_value / Decimal("100")
+                    + sum(deltas, Decimal("0")) * commission_value / Decimal("100")
+                )
+            else:
+                commission_amount = Decimal("0")
+            commissions.append(
+                AgentPolicyCommission(
+                    agent_id=row["agent_user_id"],
+                    agent_name=row["agent_name"] or "Agent",
+                    producer_number=row["producer_number"],
+                    agency_name=row["agency_name"],
+                    policy_code=row["policy_code"],
+                    policy_type=row["policy_type"],
+                    effective_date=row["effective_date"],
+                    commissionable_amount=commissionable_amount,
+                    commission_type=row["commission_type"],
+                    commission_value=commission_value,
+                    commission_amount=commission_amount,
+                )
+            )
+        return commissions
 
     async def count_policyholder_claims(
         self,

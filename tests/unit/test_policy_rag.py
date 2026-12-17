@@ -14,7 +14,12 @@ from app.core.exceptions import AppError
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.repositories.chunk_repo import ChunkRepository, RetrievedChunk
-from app.repositories.policy_repo import PolicyMetadata, PolicyRepository, PublicUserIdentity
+from app.repositories.policy_repo import (
+    AgentPolicyCommission,
+    PolicyMetadata,
+    PolicyRepository,
+    PublicUserIdentity,
+)
 from app.repositories.product_quote_repo import ProductQuoteRepository
 from app.services.manual_ingestion_service import ManualIngestionService
 from app.services.rag_service import (
@@ -25,6 +30,7 @@ from app.services.rag_service import (
     _REVISION_LABEL,
     RagContext,
     RagService,
+    _agent_name_from_message,
     _format_policy_metadata,
     _policyholder_name_from_message,
     _requested_metadata_fields,
@@ -467,6 +473,125 @@ async def test_policyholder_search_is_exact_and_active_only() -> None:
     assert "CAST(public.users.type AS VARCHAR) =" in statement
     assert "public.users.deleted_at IS NULL" in statement
     assert "concat_ws" in statement
+
+
+@pytest.mark.parametrize(
+    ("message", "agent_name"),
+    [
+        ("Show agent Will Smith's policy commission", "Will Smith"),
+        ("What are Will Smith's commissions?", "Will Smith"),
+        ("List commissions for agent Jacob Duckett", "Jacob Duckett"),
+        ("How much commission for Jacob Duckett in 2026?", "Jacob Duckett"),
+    ],
+)
+def test_agent_commission_queries_extract_agent_name(
+    message: str, agent_name: str
+) -> None:
+    assert _agent_name_from_message(message) == agent_name
+
+
+async def test_agent_commission_repository_is_super_admin_only() -> None:
+    session = _FakeSession()
+    repository = PolicyRepository(session)  # type: ignore[arg-type]
+
+    assert await repository.find_agent_policy_commissions(
+        user_type="4", agent_name="Will Smith"
+    ) == []
+    assert session.statements == []
+
+    assert await repository.find_agent_policy_commissions(
+        user_type="1", agent_name="Will Smith", created_year=2026
+    ) == []
+    statement, parameters = session.statements[0]
+    for table in (
+        "public.policies",
+        "public.agency_staffs",
+        "public.users",
+        "public.policy_type_agencies",
+        "public.policy_revisions",
+        "public.billing_records",
+        "public.billing_record_amounts",
+        "public.bills",
+    ):
+        assert table in statement
+    assert "staff.id = policy.agent_id" in statement
+    assert "rule.policy_type_id = root.root_policy_type_id" in statement
+    assert "bill.status = 2" in statement
+    assert "bill.bill_origin IN (4, 5, 6)" in statement
+    assert parameters["created_year"] == 2026
+    assert parameters["limit"] == 30
+
+
+async def test_agent_commission_context_denies_non_admins() -> None:
+    class NonAdminPolicies:
+        async def get_user_identity(self, user_id: UUID) -> PublicUserIdentity:
+            _ = user_id
+            return PublicUserIdentity(user_type="4", names=())
+
+        async def find_agent_policy_commissions(self, **kwargs: Any) -> list[Any]:
+            raise AssertionError("non-admin commission data must not be queried")
+
+    class Session:
+        async def commit(self) -> None:
+            return None
+
+    service = object.__new__(RagService)
+    service._policies = NonAdminPolicies()
+    service._session = Session()
+    context = await service._prepare_agent_commission_context(
+        message="Show agent Will Smith's commission",
+        conversation=Conversation(user_id=str(uuid4()), policy_context={}),
+        user_id=str(uuid4()),
+    )
+
+    assert context.fallback == "Agent commission details are available only to super admins."
+    assert context.citations == []
+
+
+async def test_agent_commission_context_formats_policy_codes_and_total() -> None:
+    agent_user_id = uuid4()
+    commission_row = AgentPolicyCommission(
+        agent_id=agent_user_id,
+        agent_name="Will Smith",
+        producer_number="AG-101",
+        agency_name="Example Agency",
+        policy_code="P-11-2026-4",
+        policy_type="Homeowners",
+        effective_date=None,
+        commissionable_amount=Decimal("594.00"),
+        commission_type="PERCENTAGE",
+        commission_value=Decimal("10"),
+        commission_amount=Decimal("59.40"),
+    )
+
+    class AdminPolicies:
+        async def get_user_identity(self, user_id: UUID) -> PublicUserIdentity:
+            _ = user_id
+            return PublicUserIdentity(user_type="1", names=())
+
+        async def find_agent_policy_commissions(self, **kwargs: Any) -> list[Any]:
+            assert kwargs["agent_name"] == "Will Smith"
+            assert kwargs["user_type"] == "1"
+            return [commission_row]
+
+    class Session:
+        async def commit(self) -> None:
+            return None
+
+    service = object.__new__(RagService)
+    service._policies = AdminPolicies()
+    service._session = Session()
+    context = await service._prepare_agent_commission_context(
+        message="Show agent Will Smith's commission",
+        conversation=Conversation(user_id=str(uuid4()), policy_context={}),
+        user_id=str(uuid4()),
+    )
+
+    assert "P-11-2026-4" in (context.fallback or "")
+    assert "**Total commission:** $59.40" in (context.fallback or "")
+    assert str(agent_user_id) not in (context.fallback or "")
+    assert context.citations[0]["policy_code"] == "P-11-2026-4"
+    assert str(agent_user_id) not in str(context.citations)
 
 
 def test_name_and_revision_phrases_are_parsed_without_using_policy_term_years() -> None:

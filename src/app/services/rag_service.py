@@ -59,6 +59,26 @@ _HELP_TERMS = re.compile(
     re.IGNORECASE,
 )
 _POLICY_CODE = re.compile(r"\bP-[A-Z0-9]+(?:-[A-Z0-9]+){1,4}\b", re.IGNORECASE)
+_AGENT_COMMISSION_QUERY = re.compile(r"\bcommissions?\b", re.I)
+_AGENT_NAME_PATTERNS = (
+    re.compile(
+        r"\b(?:agent|producer)\s+(?:named\s+)?"
+        r"([A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){1,3}?)"
+        r"(?=['’]s\b|\s+(?:commission|policy|policies|on|for|of|earned|made|in|during)\b|[,.?!]|$)",
+        re.I,
+    ),
+    re.compile(
+        r"\b([A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){1,3})['’]s\s+"
+        r"(?:(?:agent|producer)\s+)?commissions?\b",
+        re.I,
+    ),
+    re.compile(
+        r"\bcommissions?\s+(?:for|of)\s+"
+        r"([A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){1,3}?)"
+        r"(?=['’]s\b|\s+(?:policy|policies|in|during|earned|made)\b|[,.?!]|$)",
+        re.I,
+    ),
+)
 _REVISION_LABEL = re.compile(
     r"\b(?:policy\s+)?(?:revision|rev(?:ision)?|version)\s*[:#-]?\s*(R?\d+)\b|"
     r"\b(R\d+)\b",
@@ -320,6 +340,15 @@ def _policyholder_name_from_message(message: str) -> str | None:
     return " ".join(parts) if len(parts) >= 2 else None
 
 
+def _agent_name_from_message(message: str) -> str | None:
+    """Extract an agent name only from an explicit agent or producer phrase."""
+    for pattern in _AGENT_NAME_PATTERNS:
+        match = pattern.search(message)
+        if match:
+            return " ".join(match.group(1).split())
+    return None
+
+
 def _requested_policy_year(message: str) -> int | None:
     """Read an explicit policy year without mistaking a policy code or revision for it."""
     normalized = _POLICY_CODE.sub(" ", message)
@@ -553,6 +582,16 @@ class RagService:
             )
 
         context = conversation.policy_context or {}
+        pending_selection = context.get("pending_selection")
+        if _AGENT_COMMISSION_QUERY.search(message) or (
+            isinstance(pending_selection, dict)
+            and pending_selection.get("kind") == "agent_commission"
+        ):
+            return await self._prepare_agent_commission_context(
+                message=message,
+                conversation=conversation,
+                user_id=user_id,
+            )
         has_policy_selector = any((policy_id, revision_id, revision_label))
         contextual_person_reference = bool(
             _PERSON_PRONOUN.search(message)
@@ -699,6 +738,187 @@ class RagService:
                 history=history,
             )
         return await self._prepare_manual_context(message, history=history)
+
+    async def _prepare_agent_commission_context(
+        self,
+        *,
+        message: str,
+        conversation: Conversation,
+        user_id: str,
+    ) -> RagContext:
+        """Read the INVX agent commission report for super admins only."""
+        try:
+            user_uuid = UUID(user_id)
+        except ValueError as exc:
+            raise UnauthorizedError from exc
+        identity = await self._policies.get_user_identity(user_uuid)
+        if identity is None:
+            raise UnauthorizedError
+        if identity.user_type != SUPER_ADMIN:
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[],
+                fallback="Agent commission details are available only to super admins.",
+            )
+
+        state = conversation.policy_context or {}
+        pending = state.get("pending_selection")
+        agent_name = _agent_name_from_message(message)
+        policy_code_match = _POLICY_CODE.search(message)
+        policy_code = policy_code_match.group(0) if policy_code_match else None
+        created_year = _requested_policy_year(message)
+        agent_user_id: UUID | None = None
+
+        if isinstance(pending, dict) and pending.get("kind") == "agent_commission":
+            choice = _selection_index(message)
+            agent_ids = pending.get("agent_user_ids", [])
+            if choice is None or not isinstance(agent_ids, list) or choice >= len(agent_ids):
+                return RagContext(
+                    intent="personal",
+                    prompt_context="",
+                    citations=[],
+                    fallback="Please choose one of the listed agents by number.",
+                )
+            try:
+                agent_user_id = UUID(str(agent_ids[choice]))
+            except (ValueError, IndexError):
+                return RagContext(
+                    intent="personal",
+                    prompt_context="",
+                    citations=[],
+                    fallback="I couldn’t resolve that agent choice. Please ask again by agent name.",
+                )
+            agent_name = str(pending.get("query_agent_name") or "") or None
+            policy_code = pending.get("policy_code")
+            created_year = pending.get("created_year")
+        elif not agent_name and not policy_code and state.get("commission_agent_user_id"):
+            try:
+                agent_user_id = UUID(str(state["commission_agent_user_id"]))
+                agent_name = str(state.get("commission_agent_name") or "") or None
+            except ValueError:
+                agent_user_id = None
+
+        if agent_name is None and agent_user_id is None and policy_code is None:
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[],
+                fallback=(
+                    "Which agent should I check? Give me the agent’s full name, or a policy "
+                    "number such as `P-11-2026-4`."
+                ),
+            )
+
+        commissions = await self._policies.find_agent_policy_commissions(
+            user_type=identity.user_type,
+            agent_name=agent_name,
+            agent_user_id=agent_user_id,
+            policy_code=policy_code,
+            created_year=created_year,
+            limit=30,
+        )
+        if not commissions:
+            target = f" for **{agent_name}**" if agent_name else ""
+            if policy_code:
+                target += f" on policy `{policy_code}`"
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[],
+                fallback=f"I couldn’t find commission records{target} in the available data.",
+            )
+
+        agent_options: dict[UUID, tuple[str, str | None]] = {}
+        for item in commissions:
+            agent_options[item.agent_id] = (item.agent_name, item.producer_number)
+        if len(agent_options) > 1:
+            agent_ids = list(agent_options)
+            labels = [
+                f"{index}. **{name}**"
+                + (f" — Producer/agency code `{producer_number}`" if producer_number else "")
+                for index, (name, producer_number) in enumerate(agent_options.values(), start=1)
+            ]
+            state["pending_selection"] = {
+                "kind": "agent_commission",
+                "agent_user_ids": [str(value) for value in agent_ids],
+                "query_agent_name": agent_name,
+                "policy_code": policy_code,
+                "created_year": created_year,
+            }
+            conversation.policy_context = state
+            await self._session.commit()
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[],
+                fallback=(
+                    "## I found multiple agents with that name\n\n"
+                    + "\n".join(labels)
+                    + "\n\nWhich agent do you mean? Reply with a number."
+                ),
+            )
+
+        selected_agent_id = next(iter(agent_options))
+        selected_agent_name = agent_options[selected_agent_id][0]
+        state["commission_agent_user_id"] = str(selected_agent_id)
+        state["commission_agent_name"] = selected_agent_name
+        state.pop("pending_selection", None)
+        conversation.policy_context = state
+        await self._session.commit()
+
+        total_commission = sum(
+            (item.commission_amount for item in commissions), Decimal("0")
+        )
+        headers = [
+            "| Policy | Policy type | Commission basis | Rate | Commission |",
+            "| --- | --- | ---: | ---: | ---: |",
+        ]
+        for item in commissions:
+            if item.commission_type == "PERCENTAGE" and item.commission_value is not None:
+                rate = f"{item.commission_value:g}%"
+            elif item.commission_type == "FLAT" and item.commission_value is not None:
+                rate = f"${item.commission_value:,.2f} flat"
+            else:
+                rate = "No rule"
+            headers.append(
+                f"| `{item.policy_code}` | {item.policy_type or 'Not recorded'} | "
+                f"${item.commissionable_amount:,.2f} | {rate} | "
+                f"${item.commission_amount:,.2f} |"
+            )
+        if created_year:
+            title = f"### Agent commission for {selected_agent_name} ({created_year})"
+        else:
+            title = f"### Agent commission for {selected_agent_name}"
+        if policy_code:
+            title += f" — policy `{policy_code}`"
+        note = (
+            "\n\nCommission amounts follow the INVX agent commission report rules, including "
+            "the configured flat or percentage rate and eligible paid revision adjustments."
+        )
+        if len(commissions) == 30:
+            note += " Showing up to 30 matching policies; add a policy number or year to narrow it."
+        answer = (
+            f"{title}\n\n"
+            + "\n".join(headers)
+            + f"\n\n**Total commission:** ${total_commission:,.2f}"
+            + note
+        )
+        citations = [
+            {
+                "citation_id": f"DB{index}",
+                "source_type": "policy_database",
+                "policy_code": item.policy_code,
+                "fields": ["agent_commission"],
+            }
+            for index, item in enumerate(commissions, start=1)
+        ]
+        return RagContext(
+            intent="personal",
+            prompt_context="",
+            citations=citations,
+            fallback=answer,
+        )
 
     async def _prepare_product_context(
         self, *, message: str, conversation: Conversation, user_id: str
