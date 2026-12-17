@@ -38,6 +38,10 @@ RESPONSE_LIMIT_REPLY = (
     "Please try a shorter, more focused query."
 )
 _INPUT_LIMIT_CLASSIFICATION = "__input_limit__"
+_UUID_REFERENCE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
 
 
 class ChatService:
@@ -114,7 +118,7 @@ class ChatService:
     ) -> tuple[str, TokenUsage]:
         """Ask the chat model for a short title, falling back to the user query."""
         safe_query = _redact_prompt_pii(query, redact_values)
-        fallback = self._fallback_title(safe_query)
+        fallback = self.sanitize_public_answer(self._fallback_title(safe_query), [])
         try:
             generated = await self._provider.generate_with_usage(
                 [
@@ -135,7 +139,8 @@ class ChatService:
             )
             title = " ".join(generated.text.split()).strip(" \"'`")
             title = re.sub(r"^(?:title\s*:\s*)", "", title, flags=re.IGNORECASE)
-            return title[:255] if title else fallback, generated.usage
+            safe_title = self.sanitize_public_answer(title[:255] if title else fallback, [])
+            return safe_title, generated.usage
         except Exception:
             return fallback, TokenUsage()
 
@@ -546,7 +551,9 @@ class ChatService:
         message: str,
     ) -> str:
         """Set a safe local title without another model call for an oversized query."""
-        title = ChatService._fallback_title(_redact_prompt_pii(message))
+        title = ChatService.sanitize_public_answer(
+            ChatService._fallback_title(_redact_prompt_pii(message)), []
+        )
         conversation.title = title
         return title
 
@@ -578,10 +585,13 @@ class ChatService:
             for item in history[:-1]
             if item.role in {"user", "assistant"} and item.content.strip()
         ][-4:]
-        recent_history_text = "\n".join(
-            f"{item.role}: {_redact_prompt_pii(' '.join(item.content.split()))[:360]}"
-            for item in recent_history
-        ) or "(none)"
+        recent_history_text = (
+            "\n".join(
+                f"{item.role}: {_redact_prompt_pii(' '.join(item.content.split()))[:360]}"
+                for item in recent_history
+            )
+            or "(none)"
+        )
         prompt = (
             "Classify the latest user message for a policy and system-help assistant. "
             "Return exactly one label: help, personal, both, conversational, or other. "
@@ -732,19 +742,23 @@ class ChatService:
     def _format_grounded_answer(answer: str, context: RagContext | None) -> str:
         """Validate any model citation markers, then keep citations out of answer text."""
         if context is None:
-            return answer
+            return ChatService.sanitize_public_answer(answer, [])
         if context.conversational:
-            return answer.strip()
+            return ChatService.sanitize_public_answer(answer.strip(), context.citations)
         if not context.citations:
-            return context.fallback or (
-                "I could not verify an answer in the available documents. Please contact support."
+            return ChatService.sanitize_public_answer(
+                context.fallback
+                or "I could not verify an answer in the available documents. "
+                "Please contact support.",
+                context.citations,
             )
         allowed = {item["citation_id"] for item in context.citations}
         citation_pattern = re.compile(r"\[C(\d+)\]")
         answer_blocks = [block for block in re.split(r"\n\s*\n", answer) if block.strip()]
         if not answer_blocks:
-            return (
-                "I could not verify an answer in the available documents. Please contact support."
+            return ChatService.sanitize_public_answer(
+                "I could not verify an answer in the available documents. Please contact support.",
+                context.citations,
             )
         cited = {f"C{value}" for value in citation_pattern.findall(answer)}
         if not cited.issubset(allowed):
@@ -759,9 +773,81 @@ class ChatService:
         )
         answer = re.sub(r"\s*\[C\d+\]", "", answer)
         answer = re.sub(r"\n{3,}", "\n\n", answer).strip()
-        return answer or (
-            "I could not verify an answer in the available documents. Please contact support."
+        return ChatService.sanitize_public_answer(
+            answer
+            or "I could not verify an answer in the available documents. Please contact support.",
+            context.citations,
         )
+
+    @staticmethod
+    def sanitize_public_answer(
+        answer: str,
+        citations: list[dict[str, Any]] | None,
+    ) -> str:
+        """Replace internal record UUIDs with supported business codes or omit them."""
+        if not _UUID_REFERENCE.search(answer):
+            return answer
+
+        public_refs: dict[str, str] = {}
+        for citation in citations or []:
+            for key, value in citation.items():
+                if not isinstance(value, str) or not _UUID_REFERENCE.fullmatch(value):
+                    continue
+                if key == "revision_id":
+                    replacement = citation.get("revision_label")
+                elif key == "quote_id":
+                    replacement = citation.get("quote_code")
+                elif citation.get("source_type") == "claim_database":
+                    replacement = citation.get("claim_code") or citation.get("policy_code")
+                elif citation.get("source_type") == "policy_type_database":
+                    replacement = (
+                        citation.get("api_code")
+                        or citation.get("insvista_policy_code")
+                        or citation.get("label")
+                    )
+                elif citation.get("source_type") == "policy_document":
+                    replacement = (
+                        citation.get("doc_code")
+                        or citation.get("document_name")
+                        or citation.get("policy_code")
+                    )
+                else:
+                    replacement = citation.get("policy_code") or citation.get("label")
+                if isinstance(replacement, str) and replacement:
+                    public_refs[value.casefold()] = replacement
+
+        return _UUID_REFERENCE.sub(
+            lambda match: public_refs.get(match.group(0).casefold(), "the referenced record"),
+            answer,
+        )
+
+    @staticmethod
+    def sanitize_public_citations(
+        citations: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]] | None:
+        """Remove internal UUID values from citations sent to chat clients."""
+        if citations is None:
+            return None
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, UUID):
+                return None
+            if isinstance(value, str):
+                if _UUID_REFERENCE.fullmatch(value):
+                    return None
+                return _UUID_REFERENCE.sub("[internal reference hidden]", value)
+            if isinstance(value, dict):
+                cleaned: dict[str, Any] = {}
+                for key, child in value.items():
+                    safe_child = clean(child)
+                    if safe_child is not None:
+                        cleaned[key] = safe_child
+                return cleaned
+            if isinstance(value, list):
+                return [safe for item in value if (safe := clean(item)) is not None]
+            return value
+
+        return [clean(item) for item in citations]
 
 
 def _redact_prompt_pii(value: str, extra_values: tuple[str, ...] = ()) -> str:

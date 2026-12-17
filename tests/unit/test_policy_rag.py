@@ -21,6 +21,7 @@ from app.services.rag_service import (
     _LATEST_REQUEST,
     _POLICY_CODE,
     _POLICYHOLDER_NAME,
+    _QUOTE_CODE,
     _REVISION_LABEL,
     RagContext,
     RagService,
@@ -161,12 +162,24 @@ async def test_policy_type_family_search_uses_columns_defined_by_recursive_cte()
     assert "matched_tree.parent_id IS NULL" in statement
 
 
-async def test_purchased_policy_type_question_is_recognized_as_a_policyholder_query(
+@pytest.mark.parametrize(
+    ("message", "holder_name"),
+    [
+        ("Which policy type does jacob duckett has purchased?", "jacob duckett"),
+        ("Which policy types has Will Smith purchased?", "Will Smith"),
+        ("Which policy types has Will Smith purchased in 2026?", "Will Smith"),
+        ("Give me list of polices purchased by Will Smith", "Will Smith"),
+        ("Give me list of policies purchased by Will Smith in 2026", "Will Smith"),
+        ("Find Will Smith’s policies that were active in 2026.", "Will Smith"),
+    ],
+)
+async def test_policyholder_portfolio_questions_use_the_authorized_policy_path(
     monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    holder_name: str,
 ) -> None:
-    """Keep purchased-type questions on the authorized policyholder lookup path."""
-    message = "Which policy type does jacob duckett has purchased?"
-    assert _policyholder_name_from_message(message) == "jacob duckett"
+    """Keep natural policy portfolio questions on the authorized lookup path."""
+    assert _policyholder_name_from_message(message) == holder_name
     service = object.__new__(RagService)
     calls: list[str] = []
 
@@ -188,6 +201,50 @@ async def test_purchased_policy_type_question_is_recognized_as_a_policyholder_qu
         conversation=Conversation(user_id="user-1", policy_context={}),
         user_id="user-1",
         intent_hint="personal",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.intent == "personal"
+    assert calls == ["policy"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "What did he choose?",
+        "Does she have any claims?",
+        "Which types have they purchased?",
+    ],
+)
+async def test_person_pronoun_followups_reuse_the_selected_holder_context(
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+) -> None:
+    """Resolve person pronouns only through the selected conversation policyholder."""
+    service = object.__new__(RagService)
+    conversation = Conversation(
+        user_id="user-1",
+        policy_context={
+            "selected_holder_id": str(uuid4()),
+            "selected_holder_name": "Will Smith",
+        },
+    )
+    calls: list[str] = []
+
+    async def prepare_policy_context(self: RagService, **kwargs: Any) -> RagContext:
+        _ = self, kwargs
+        calls.append("policy")
+        return RagContext(intent="personal", prompt_context="", citations=[])
+
+    monkeypatch.setattr(RagService, "_prepare_policy_context", prepare_policy_context)
+
+    context = await service.prepare_context(
+        message=message,
+        conversation=conversation,
+        user_id="user-1",
+        intent_hint="help",
         policy_id=None,
         revision_id=None,
         revision_label=None,
@@ -631,6 +688,7 @@ def test_policy_metadata_answer_uses_only_complete_requested_database_fields() -
         current_state="IN_FORCE",
         revision_id=uuid4(),
         revision_label="R1",
+        quote_code="Q-11-2026-15",
     )
 
     answer = _format_policy_metadata(
@@ -661,6 +719,43 @@ def test_policy_metadata_answer_uses_only_complete_requested_database_fields() -
     assert incomplete is None
 
 
+def test_quote_reference_uses_business_code_and_never_matches_plain_quote_word() -> None:
+    """Recognize INVX quote codes without treating prose or UUIDs as quote references."""
+    code = _QUOTE_CODE.search("What is the premium for quote Q-11-2026-15?")
+
+    assert code is not None
+    assert code.group(0) == "Q-11-2026-15"
+    assert _QUOTE_CODE.search("What does this policy quote form ask?") is None
+    assert _QUOTE_CODE.search("Quote ID: 91407e45-6242-45b0-aa05-59386053fa7f") is None
+
+
+async def test_status_and_premium_by_quote_code_use_quote_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Route a human-facing quote code to role-scoped quote lookup."""
+    service = object.__new__(RagService)
+    calls: list[str] = []
+
+    async def prepare_quote_context(self: RagService, **kwargs: Any) -> RagContext:
+        _ = self, kwargs
+        calls.append("quote")
+        return RagContext(intent="quote", prompt_context="", citations=[])
+
+    monkeypatch.setattr(RagService, "_prepare_quote_context", prepare_quote_context)
+    context = await service.prepare_context(
+        message="What is the status and premium of quote Q-11-2026-15?",
+        conversation=Conversation(user_id="user-1", policy_context={}),
+        user_id="user-1",
+        intent_hint="help",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.intent == "quote"
+    assert calls == ["quote"]
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -670,6 +765,14 @@ def test_policy_metadata_answer_uses_only_complete_requested_database_fields() -
         "What are the policy details?",
         "Can you tell me more about the selected policy?",
         "Now give me the policy summary",
+        (
+            "What questions does this policy quote form ask, and which forms or templates "
+            "are linked to it?"
+        ),
+        (
+            "What questions does this policy P-11-2026-4 quote form ask, and which forms or "
+            "templates are linked to it?"
+        ),
     ],
 )
 async def test_policy_followup_reuses_saved_conversation_selection(
@@ -680,7 +783,11 @@ async def test_policy_followup_reuses_saved_conversation_selection(
     service = object.__new__(RagService)
     conversation = Conversation(
         user_id="user-1",
-        policy_context={"policy_id": str(uuid4()), "revision_id": str(uuid4())},
+        policy_context=(
+            {}
+            if _POLICY_CODE.search(message)
+            else {"policy_id": str(uuid4()), "revision_id": str(uuid4())}
+        ),
     )
     calls: list[dict[str, Any]] = []
 
@@ -769,6 +876,7 @@ async def test_complete_policy_metadata_answer_skips_document_embedding() -> Non
         holder_id=holder_id,
         revision_id=revision_id,
     )
+
     service._session = _CommitCounter()
     conversation = Conversation(user_id="user-1", policy_context={})
 
@@ -792,6 +900,40 @@ async def test_complete_policy_metadata_answer_skips_document_embedding() -> Non
     )
     assert context.citations[0]["source_type"] == "policy_database"
     assert service._session.commits == 1
+
+
+async def test_quote_id_followup_returns_the_friendly_quote_code() -> None:
+    """Resolve a policy revision's internal quote UUID to its user-facing quote code."""
+    service = object.__new__(RagService)
+    policy_id = uuid4()
+    holder_id = uuid4()
+    revision_id = uuid4()
+    repository = _CompletePolicyMetadata(
+        policy_id=policy_id,
+        holder_id=holder_id,
+        revision_id=revision_id,
+        holder_name="Will Smith",
+    )
+    service._policies = repository
+    service._session = _CommitCounter()
+
+    class _QuoteCodeLookup:
+        async def find_quotes(self, **kwargs: Any) -> list[Any]:
+            assert kwargs["quote_id"] == repository.metadata.quote_id
+            assert kwargs["user_type"] == "1"
+            return [SimpleNamespace(quote_code="Q-11-2026-15")]
+
+    service._products = _QuoteCodeLookup()
+    context = await service._prepare_policy_context(
+        message="Give me the quote ID for Will Smith’s policy P-10-2026-4",
+        conversation=Conversation(user_id="user-1", policy_context={}),
+        user_id=str(uuid4()),
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.fallback == "- **Quote ID:** Q-11-2026-15"
 
 
 def test_policy_document_context_includes_structured_dates_and_premium() -> None:
@@ -994,7 +1136,15 @@ async def test_quote_id_followup_keeps_saved_policy_and_explicit_revision() -> N
         revision_id=r1_id,
         holder_name="Will Smith",
     )
+    repository = service._policies
     service._session = _CommitCounter()
+
+    class _QuoteCodeLookup:
+        async def find_quotes(self, **kwargs: Any) -> list[Any]:
+            assert kwargs["quote_id"] == repository.metadata.quote_id
+            return [SimpleNamespace(quote_code="Q-11-2026-15")]
+
+    service._products = _QuoteCodeLookup()
     conversation = Conversation(
         user_id="user-1",
         policy_context={"policy_id": str(policy_id), "revision_id": str(r3_id)},
@@ -1015,9 +1165,7 @@ async def test_quote_id_followup_keeps_saved_policy_and_explicit_revision() -> N
     assert service._policies.requested_revision_label == "r1"
     assert conversation.policy_context["policy_id"] == str(policy_id)
     assert conversation.policy_context["revision_id"] == str(r1_id)
-    assert context.fallback == (
-        f"- **Quote ID:** {service._policies.metadata.quote_id}\n- **Revision:** R1"
-    )
+    assert context.fallback == ("- **Quote ID:** Q-11-2026-15\n- **Revision:** R1")
     assert context.citations[0]["source_type"] == "policy_database"
 
 

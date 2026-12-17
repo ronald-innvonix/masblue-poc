@@ -51,6 +51,7 @@ class PolicyMetadata:
     revision_id: UUID
     revision_label: str | None
     quote_id: UUID | None = None
+    quote_code: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

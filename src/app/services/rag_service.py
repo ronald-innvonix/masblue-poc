@@ -47,10 +47,11 @@ from app.utils.document_text import (
 logger = structlog.get_logger(__name__)
 _PERSONAL_TERMS = re.compile(
     r"\b(my policy|my coverage|my deductible|my declaration|my premium|policy number|"
-    r"policy|premium|coverage|deductible|endorsement|declaration|revision|claim|insured|"
+    r"polic(?:y|ies|e?s)|premium|coverage|deductible|endorsement|declaration|revision|claim|insured|"
     r"quotation|quote|questionnaire|payment method|additional insured|liabilit(?:y|ies))\b",
     re.IGNORECASE,
 )
+_PERSON_PRONOUN = re.compile(r"\b(?:he|she|they|him|her|them|his|hers|their|theirs)\b", re.I)
 _HELP_TERMS = re.compile(
     r"\b(help|how do i|manual|screen|dashboard|navigate|flow|menu|button|page|"
     r"step|steps|where|click|open|upload|submit|download|login|log in|sign up|signup|"
@@ -135,8 +136,14 @@ _POLICY_METADATA_FIELDS = {
 }
 _POLICY_TYPE_QUERY = re.compile(r"\bpolicy\s+type\b", re.IGNORECASE)
 _POLICYHOLDER_TYPES_QUERY = re.compile(
-    r"\b(?:which|what)\s+policy\s+types?\b.*\b(?:purchased|bought|own|has|have)\b|"
+    r"\b(?:which|what)\s+(?:policy\s+)?types?\b.*\b(?:purchased|bought|own|has|have)\b|"
     r"\bpolicy\s+types?\b.*\b(?:purchased|bought)\b",
+    re.IGNORECASE,
+)
+_POLICYHOLDER_POLICY_LIST_QUERY = re.compile(
+    r"\b(?:list|show|give\s+me|what\s+are)\b.{0,40}\bpolic(?:y|ies|e?s)\b.{0,50}"
+    r"\b(?:purchased|bought|owned)\b|"
+    r"\bpolic(?:y|ies|e?s)\b.{0,30}\b(?:purchased|bought|owned)\b",
     re.IGNORECASE,
 )
 _POLICY_COUNT_QUERY = re.compile(
@@ -170,7 +177,8 @@ _POLICYHOLDER_SUBJECT = re.compile(
     r"\b(?:does|did|has|have)\s+([A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){1,3}?)"
     r"\s+(?=(?:have|has|buy|bought|purchase|purchased|make|made|file|filed|"
     r"select|selected|use|uses|used)\b)|"
-    r"^\s*([A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){1,3})\s+"
+    r"^\s*(?!which\b|what\b|who\b|where\b|when\b|why\b|give\b|show\b|list\b)"
+    r"([A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){1,3})\s+"
     r"(?=(?:has|have|bought|purchased|selected|made|filed)\b)",
     re.IGNORECASE,
 )
@@ -208,7 +216,10 @@ _NEW_QUOTE_INQUIRY = re.compile(
     r"\b(quote|quotation)s?\b|\b(quote|quotation)s?\b.{0,50}\b(for|new|possible)\b",
     re.IGNORECASE,
 )
-_QUOTE_CODE = re.compile(r"\b(?:Q|QT|QUOTE)[-_]?[A-Z0-9][A-Z0-9-]{2,}\b", re.IGNORECASE)
+_QUOTE_CODE = re.compile(
+    r"\b(?:QT|Q|QUOTE)[-_](?=[A-Z0-9]*\d)[A-Z0-9]+(?:-[A-Z0-9]+){1,4}\b",
+    re.IGNORECASE,
+)
 _QUOTE_LOOKUP_QUERY = re.compile(
     r"\b(my|our|his|her|their)\s+(quote|quotation)s?\b|"
     r"\b(quote|quotation)s?\s+(for|with|number|code|id)\b|"
@@ -277,12 +288,29 @@ _NAME_LEADING_FILLER = {
 
 def _policyholder_name_from_message(message: str) -> str | None:
     """Extract a holder name from supported name phrases or a possessive question."""
-    holder_match = _POLICYHOLDER_NAME.search(message)
-    if holder_match:
-        return holder_match.group(1)
+    by_match = re.search(
+        r"\bby\s+([A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){1,3})"
+        r"(?=['’]s\b|\s+(?:in|during|for|with|who|has|have|purchased|bought|"
+        r"policy|policies|20\d{2})\b|[.!?,]|$)",
+        message,
+        re.IGNORECASE,
+    )
+    if by_match:
+        parts = by_match.group(1).split()
+        while len(parts) > 2 and parts[-1].casefold() in {
+            "during",
+            "for",
+            "in",
+            "with",
+        }:
+            parts.pop()
+        return " ".join(parts)
     subject_match = _POLICYHOLDER_SUBJECT.search(message)
     if subject_match:
         return next(group for group in subject_match.groups() if group)
+    holder_match = _POLICYHOLDER_NAME.search(message)
+    if holder_match:
+        return holder_match.group(1)
     possessive_match = _POSSESSIVE_POLICYHOLDER_NAME.search(message)
     if possessive_match is None:
         return None
@@ -526,6 +554,14 @@ class RagService:
 
         context = conversation.policy_context or {}
         has_policy_selector = any((policy_id, revision_id, revision_label))
+        contextual_person_reference = bool(
+            _PERSON_PRONOUN.search(message)
+            and (
+                context.get("selected_holder_id")
+                or context.get("policy_holder_id")
+                or context.get("selected_holder_name")
+            )
+        )
         purchased_policy_type_question = bool(_POLICYHOLDER_TYPES_QUERY.search(message))
         policy_quote_id_question = bool(
             context.get("policy_id")
@@ -534,10 +570,12 @@ class RagService:
         has_personal_intent = (
             has_policy_selector
             or purchased_policy_type_question
+            or bool(_POLICYHOLDER_POLICY_LIST_QUERY.search(message))
             or policy_quote_id_question
+            or contextual_person_reference
             or bool(_PERSONAL_TERMS.search(message))
             or bool(_POLICY_CODE.search(message))
-            or bool(_POLICYHOLDER_NAME.search(message))
+            or _policyholder_name_from_message(message) is not None
             or bool(_requested_metadata_fields(message))
         )
         has_help_intent = bool(_HELP_TERMS.search(message))
@@ -549,7 +587,9 @@ class RagService:
             or (context.get("selected_quote_id") and _QUOTE_FOLLOWUP_QUERY.search(message))
         )
         new_quote_inquiry = bool(_NEW_QUOTE_INQUIRY.search(message)) and not (
-            _QUOTE_CODE.search(message) or context.get("selected_quote_id")
+            _QUOTE_CODE.search(message)
+            or context.get("selected_quote_id")
+            or policy_quote_id_question
         )
         policy_form_followup = (
             bool(
@@ -570,6 +610,7 @@ class RagService:
                 and _PRODUCT_FORM_QUERY.search(message)
                 and not _PRODUCT_CATALOG_QUERY.search(message)
             )
+            or bool(_POLICY_CODE.search(message) and _PRODUCT_FORM_QUERY.search(message))
             or bool(
                 context.get("policy_id")
                 and _POLICY_TYPE_QUERY.search(message)
@@ -785,10 +826,13 @@ class RagService:
         }:
             lines.append("\n**Enabled agencies:**")
             lines.extend(f"- {name}" for name in details.agency_names[:12])
+        citation = self._database_citation("policy_type_database", product.id, product.type_name)
+        if product.api_code:
+            citation["api_code"] = product.api_code
         return RagContext(
             "product",
             "",
-            [self._database_citation("policy_type_database", product.id, product.type_name)],
+            [citation],
             fallback="\n".join(lines),
         )
 
@@ -821,6 +865,9 @@ class RagService:
             re.I,
         )
         holder = _policyholder_name_from_message(message)
+        if holder is None and state.get("selected_holder_name") and _PERSON_PRONOUN.search(message):
+            holder = str(state["selected_holder_name"])
+            quote_id = None
         if holder is None:
             holder_match = re.search(
                 r"\b(?:for|of)\s+([A-Z][\w'-]*(?:\s+[A-Z][\w'-]*){1,3})"
@@ -860,6 +907,11 @@ class RagService:
                 ),
             )
         if len(quotes) > 1:
+            holder_ids = {quote.policy_holder_id for quote in quotes if quote.policy_holder_id}
+            if len(holder_ids) == 1:
+                state["selected_holder_id"] = str(next(iter(holder_ids)))
+                if holder:
+                    state["selected_holder_name"] = holder
             state["product_pending"] = {"kind": "quote", "ids": [str(q.id) for q in quotes]}
             conversation.policy_context = state
             await self._session.commit()
@@ -879,6 +931,10 @@ class RagService:
                 ),
             )
         quote = quotes[0]
+        if quote.policy_holder_id:
+            state["selected_holder_id"] = str(quote.policy_holder_id)
+            if quote.policy_holder_name:
+                state["selected_holder_name"] = quote.policy_holder_name
         if quote.policy_type_id and _PRODUCT_CATALOG_QUERY.search(message):
             requested_type = re.sub(
                 r"\b(policy|policies|type|types|product|products|coverage|options?|"
@@ -1150,6 +1206,16 @@ class RagService:
                         citations=[],
                         fallback="Please choose one of the listed policyholders by number.",
                     )
+            elif _PERSON_PRONOUN.search(message):
+                return RagContext(
+                    intent="personal",
+                    prompt_context="",
+                    citations=[],
+                    fallback=(
+                        "I found more than one matching person. Which policyholder do you mean? "
+                        "Please reply with one of the listed numbers."
+                    ),
+                )
         if isinstance(pending, dict) and pending.get("kind") == "document":
             choice = _selection_index(message)
             candidate_ids = pending.get("document_ids", [])
@@ -1381,7 +1447,14 @@ class RagService:
             except ValueError:
                 portfolio_holder_id = None
 
+        if portfolio_holder_id is not None:
+            context["selected_holder_id"] = str(portfolio_holder_id)
+            if holder_name:
+                context["selected_holder_name"] = holder_name
+            conversation.policy_context = context
+
         if portfolio_holder_id is not None and _POLICY_COUNT_QUERY.search(message):
+            await self._session.commit()
             count = await self._policies.count_allowed_policies(
                 user_id=user_uuid,
                 user_type=identity.user_type,
@@ -1413,8 +1486,10 @@ class RagService:
         ) and (
             bool(re.search(r"\b(?:any|all|their|his|her|user's|users)\s+polic", message, re.I))
             or bool(_POSSESSIVE_POLICYHOLDER_NAME.search(message))
+            or (portfolio_holder_id is not None and bool(_PERSON_PRONOUN.search(message)))
         )
         if portfolio_holder_id is not None and claims_across_portfolio:
+            await self._session.commit()
             claim_status = _requested_claim_status(message)
             if _CLAIM_STATUS_QUERY.search(message) and not _CLAIM_COUNT_QUERY.search(message):
                 claims = await self._policies.get_policyholder_claims(
@@ -1479,6 +1554,7 @@ class RagService:
             )
 
         if portfolio_holder_id is not None and _POLICYHOLDER_TYPES_QUERY.search(message):
+            await self._session.commit()
             types = await self._policies.get_policyholder_policy_types(
                 user_id=user_uuid,
                 user_type=identity.user_type,
@@ -1636,6 +1712,7 @@ class RagService:
             "policy_code": policy.policy_code,
             "policy_holder_id": str(policy.policy_holder_id),
             "selected_holder_id": str(policy.policy_holder_id),
+            "selected_holder_name": holder_name or context.get("selected_holder_name"),
             "revision_id": str(revision.id),
             "revision_label": revision.revision_label,
         }
@@ -1797,6 +1874,15 @@ class RagService:
                 policy_id=policy.id,
                 revision_id=revision.id,
             )
+            if metadata and "quote_id" in metadata_fields and metadata.quote_id:
+                quotes = await self._products.find_quotes(
+                    user_id=user_uuid,
+                    user_type=identity.user_type,
+                    quote_id=metadata.quote_id,
+                    limit=1,
+                )
+                if quotes:
+                    metadata = replace(metadata, quote_code=quotes[0].quote_code)
             metadata_answer = _format_policy_metadata(metadata, metadata_fields)
             if metadata_answer is not None and metadata is not None:
                 if _POLICY_TYPE_QUERY.search(message):
@@ -1814,12 +1900,36 @@ class RagService:
                             "source_id": str(metadata.policy_id),
                             "policy_id": str(metadata.policy_id),
                             "policy_code": metadata.policy_code,
+                            "quote_code": metadata.quote_code,
+                            "quote_id": str(metadata.quote_id) if metadata.quote_id else None,
                             "revision_id": str(metadata.revision_id),
                             "revision_label": metadata.revision_label,
                             "fields": list(metadata_fields),
                         }
                     ],
                     fallback=metadata_answer,
+                    redact_values=(*redact_names, policy.policy_code),
+                )
+            if metadata and "quote_id" in metadata_fields and metadata.quote_id:
+                return RagContext(
+                    intent="personal",
+                    prompt_context="",
+                    citations=[
+                        {
+                            "citation_id": "DB1",
+                            "source_type": "policy_database",
+                            "source_id": str(metadata.policy_id),
+                            "policy_id": str(metadata.policy_id),
+                            "policy_code": metadata.policy_code,
+                            "revision_id": str(metadata.revision_id),
+                            "revision_label": metadata.revision_label,
+                            "fields": list(metadata_fields),
+                        }
+                    ],
+                    fallback=(
+                        f"I found policy `{metadata.policy_code}`, but couldn’t retrieve its "
+                        "quotation reference code for your account."
+                    ),
                     redact_values=(*redact_names, policy.policy_code),
                 )
 
@@ -2601,7 +2711,7 @@ def _format_policy_metadata(
     current_state = metadata.current_state
     values: dict[str, str | None] = {
         "policy_id": metadata.policy_code,
-        "quote_id": str(metadata.quote_id) if metadata.quote_id else None,
+        "quote_id": metadata.quote_code,
         "effective_dates": (
             f"{format_date(metadata.effective_date)} – {format_date(metadata.expiration_date)}"
             if metadata.effective_date is not None and metadata.expiration_date is not None

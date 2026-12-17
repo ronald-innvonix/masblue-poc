@@ -26,6 +26,7 @@ from app.schemas.chat import (
     ChatResponse,
     ConversationMessagesResponse,
     ConversationsResponse,
+    MessageItem,
 )
 from app.schemas.common import CurrentUser
 from app.services.chat_service import ChatService
@@ -69,11 +70,27 @@ async def get_conversations(
     search: Annotated[str | None, Query(max_length=200)] = None,
 ) -> ConversationsResponse:
     """Return a paginated, searchable list of the authenticated user's conversations."""
-    return await service.list_for_user(
+    response = await service.list_for_user(
         user.user_id,
         page=page,
         page_size=page_size,
         search=search.strip() if search and search.strip() else None,
+    )
+    return response.model_copy(
+        update={
+            "conversations": [
+                item.model_copy(
+                    update={
+                        "title": (
+                            ChatService.sanitize_public_answer(item.title, [])
+                            if item.title
+                            else None
+                        )
+                    }
+                )
+                for item in response.conversations
+            ]
+        }
     )
 
 
@@ -98,12 +115,25 @@ async def get_conversation_messages(
         offset=(page - 1) * page_size,
         limit=page_size,
     )
+    public_messages = [
+        MessageItem.model_validate(item).model_copy(
+            update={
+                "content": (
+                    ChatService.sanitize_public_answer(item.content, item.citations)
+                    if item.role == "assistant"
+                    else item.content
+                ),
+                "citations": ChatService.sanitize_public_citations(item.citations),
+            }
+        )
+        for item in messages
+    ]
     return ConversationMessagesResponse(
         conversation_id=conversation_id,
         page=page,
         page_size=page_size,
         total=total,
-        messages=messages,
+        messages=public_messages,
     )
 
 
@@ -125,7 +155,7 @@ async def chat(
         conversation_id=conversation_id,
         message=answer,
         intent=intent,
-        citations=citations,
+        citations=ChatService.sanitize_public_citations(citations),
     )
 
 

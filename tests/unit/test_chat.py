@@ -279,6 +279,62 @@ def test_answer_strips_markers_and_source_footer() -> None:
     assert answer == "Open Documents and upload the file."
 
 
+def test_answer_replaces_internal_uuids_with_custom_module_references() -> None:
+    """Do not expose INVX UUIDs when a matching policy or quote code is available."""
+    policy_uuid = str(uuid4())
+    quote_uuid = str(uuid4())
+    context = RagContext(
+        intent="personal",
+        prompt_context="The saved quote has a status.",
+        citations=[
+            {
+                "citation_id": "C1",
+                "source_type": "policy_database",
+                "source_id": policy_uuid,
+                "policy_id": policy_uuid,
+                "policy_code": "P-11-2026-4",
+                "quote_id": quote_uuid,
+                "quote_code": "Q-11-2026-15",
+                "revision_id": str(uuid4()),
+                "revision_label": "R1",
+            }
+        ],
+    )
+
+    answer = ChatService._format_grounded_answer(
+        f"Policy {policy_uuid} uses quote {quote_uuid}.",
+        context,
+    )
+
+    assert answer == "Policy P-11-2026-4 uses quote Q-11-2026-15."
+    assert policy_uuid not in answer
+    assert quote_uuid not in answer
+
+
+def test_unmapped_uuid_is_removed_from_answer_and_public_citations() -> None:
+    """Hide internal UUIDs when no customer-facing INVX reference is available."""
+    internal_uuid = str(uuid4())
+    answer = ChatService._format_grounded_answer(
+        f"The record is {internal_uuid}.",
+        RagContext(intent="help", prompt_context="", citations=[], conversational=True),
+    )
+    citations = ChatService.sanitize_public_citations(
+        [
+            {
+                "citation_id": "C1",
+                "source_id": internal_uuid,
+                "policy_id": internal_uuid,
+                "policy_code": "P-11-2026-4",
+                "revision_id": str(uuid4()),
+            }
+        ]
+    )
+
+    assert answer == "The record is the referenced record."
+    assert citations == [{"citation_id": "C1", "policy_code": "P-11-2026-4"}]
+    assert internal_uuid not in str(citations)
+
+
 def test_answer_with_unknown_citation_abstains() -> None:
     """Reject model-provided citation identifiers absent from retrieved evidence."""
     context = RagContext(
@@ -337,9 +393,11 @@ async def test_classifier_receives_recent_user_context_and_saves_usage() -> None
     service._intent_provider = _Classifier()
     service._intent_config = object()
     service._max_input_tokens = 12_000
-    conversation = type("ConversationStub", (), {
-        "policy_context": {"policy_id": str(uuid4()), "revision_id": str(uuid4())}
-    })()
+    conversation = type(
+        "ConversationStub",
+        (),
+        {"policy_context": {"policy_id": str(uuid4()), "revision_id": str(uuid4())}},
+    )()
     history = [
         Message(role="user", content="What is my policy premium?"),
         Message(role="assistant", content="Your premium is $100.", intent="personal"),
