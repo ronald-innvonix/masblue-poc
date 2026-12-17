@@ -484,9 +484,7 @@ async def test_policyholder_search_is_exact_and_active_only() -> None:
         ("How much commission for Jacob Duckett in 2026?", "Jacob Duckett"),
     ],
 )
-def test_agent_commission_queries_extract_agent_name(
-    message: str, agent_name: str
-) -> None:
+def test_agent_commission_queries_extract_agent_name(message: str, agent_name: str) -> None:
     assert _agent_name_from_message(message) == agent_name
 
 
@@ -494,14 +492,17 @@ async def test_agent_commission_repository_is_super_admin_only() -> None:
     session = _FakeSession()
     repository = PolicyRepository(session)  # type: ignore[arg-type]
 
-    assert await repository.find_agent_policy_commissions(
-        user_type="4", agent_name="Will Smith"
-    ) == []
+    assert (
+        await repository.find_agent_policy_commissions(user_type="4", agent_name="Will Smith") == []
+    )
     assert session.statements == []
 
-    assert await repository.find_agent_policy_commissions(
-        user_type="1", agent_name="Will Smith", created_year=2026
-    ) == []
+    assert (
+        await repository.find_agent_policy_commissions(
+            user_type="1", agent_name="Will Smith", created_year=2026
+        )
+        == []
+    )
     statement, parameters = session.statements[0]
     for table in (
         "public.policies",
@@ -516,10 +517,19 @@ async def test_agent_commission_repository_is_super_admin_only() -> None:
         assert table in statement
     assert "staff.id = policy.agent_id" in statement
     assert "rule.policy_type_id = root.root_policy_type_id" in statement
+    assert "CAST(:agent_user_id AS UUID) IS NULL" in statement
+    assert "CAST(:policy_code AS TEXT) IS NULL" in statement
+    assert "CAST(:created_year AS INTEGER) IS NULL" in statement
     assert "bill.status = 2" in statement
     assert "bill.bill_origin IN (4, 5, 6)" in statement
     assert parameters["created_year"] == 2026
     assert parameters["limit"] == 30
+
+    await repository.find_agent_policy_commissions(user_type="1", policy_code="P-09-2026-15")
+    policy_query, policy_parameters = session.statements[1]
+    assert "CAST(:agent_user_id AS UUID) IS NULL" in policy_query
+    assert policy_parameters["agent_user_id"] is None
+    assert policy_parameters["policy_code"] == "P-09-2026-15"
 
 
 async def test_agent_commission_context_denies_non_admins() -> None:

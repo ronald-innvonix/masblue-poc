@@ -383,7 +383,9 @@ class PolicyRepository:
         limit: int = 30,
     ) -> list[AgentPolicyCommission]:
         """Read report-equivalent commission totals for super-admin agent lookups only."""
-        if user_type != SUPER_ADMIN or (agent_name is None and agent_user_id is None and policy_code is None):
+        if user_type != SUPER_ADMIN or (
+            agent_name is None and agent_user_id is None and policy_code is None
+        ):
             return []
 
         params: dict[str, object] = {
@@ -419,12 +421,15 @@ class PolicyRepository:
                 " JOIN public.policy_types product ON product.id = quote.policy_type_id "
                 "  AND product.deleted_at IS NULL "
                 " WHERE policy.deleted_at IS NULL "
-                "  AND (:agent_name IS NULL OR "
+                "  AND (CAST(:agent_name AS TEXT) IS NULL OR "
                 "   LOWER(COALESCE(agent_user.name, concat_ws(' ', agent_user.first_name, "
-                "    agent_user.last_name))) LIKE LOWER(:agent_search)) "
-                "  AND (:agent_user_id IS NULL OR staff.user_id = :agent_user_id) "
-                "  AND (:policy_code IS NULL OR policy.policy_code ILIKE :policy_code) "
-                "  AND (:created_year IS NULL OR EXTRACT(YEAR FROM policy.created_at) = :created_year) "
+                "    agent_user.last_name))) LIKE LOWER(CAST(:agent_search AS TEXT))) "
+                "  AND (CAST(:agent_user_id AS UUID) IS NULL "
+                "OR staff.user_id = CAST(:agent_user_id AS UUID)) "
+                "  AND (CAST(:policy_code AS TEXT) IS NULL "
+                "OR policy.policy_code ILIKE CAST(:policy_code AS TEXT)) "
+                "  AND (CAST(:created_year AS INTEGER) IS NULL OR "
+                "EXTRACT(YEAR FROM policy.created_at) = CAST(:created_year AS INTEGER)) "
                 " ORDER BY policy.policy_code "
                 " LIMIT :limit"
                 "), "
@@ -440,7 +445,8 @@ class PolicyRepository:
                 " WHERE NOT parent.id = ANY(lineage.path)"
                 "), root_types AS ("
                 " SELECT DISTINCT ON (policy_id) policy_id, ancestor_id AS root_policy_type_id "
-                " FROM type_lineage WHERE parent_id IS NULL ORDER BY policy_id, cardinality(path) DESC"
+                " FROM type_lineage WHERE parent_id IS NULL "
+                "ORDER BY policy_id, cardinality(path) DESC"
                 "), revision_rows AS ("
                 " SELECT revision.policy_id, revision.quote_id, revision.revision_label, "
                 "  COUNT(*) OVER (PARTITION BY revision.policy_id) AS revision_count, "
@@ -516,10 +522,9 @@ class PolicyRepository:
             elif row["commission_type"] == "FLAT":
                 commission_amount = commission_value
             elif row["commission_type"] == "PERCENTAGE":
-                commission_amount = (
-                    base_premium * commission_value / Decimal("100")
-                    + sum(deltas, Decimal("0")) * commission_value / Decimal("100")
-                )
+                commission_amount = base_premium * commission_value / Decimal("100") + sum(
+                    deltas, Decimal("0")
+                ) * commission_value / Decimal("100")
             else:
                 commission_amount = Decimal("0")
             commissions.append(

@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
 from uuid import UUID
@@ -345,7 +346,19 @@ def _agent_name_from_message(message: str) -> str | None:
     for pattern in _AGENT_NAME_PATTERNS:
         match = pattern.search(message)
         if match:
-            return " ".join(match.group(1).split())
+            parts = re.sub(r"['’]s$", "", match.group(1).strip()).split()
+            while len(parts) > 2 and parts[0].casefold() in {
+                "are",
+                "give",
+                "list",
+                "show",
+                "tell",
+                "the",
+                "what",
+                "who",
+            }:
+                parts.pop(0)
+            return " ".join(parts)
     return None
 
 
@@ -787,7 +800,9 @@ class RagService:
                     intent="personal",
                     prompt_context="",
                     citations=[],
-                    fallback="I couldn’t resolve that agent choice. Please ask again by agent name.",
+                    fallback=(
+                        "I couldn’t resolve that agent choice. Please ask again by agent name."
+                    ),
                 )
             agent_name = str(pending.get("query_agent_name") or "") or None
             policy_code = pending.get("policy_code")
@@ -867,9 +882,7 @@ class RagService:
         conversation.policy_context = state
         await self._session.commit()
 
-        total_commission = sum(
-            (item.commission_amount for item in commissions), Decimal("0")
-        )
+        total_commission = sum((item.commission_amount for item in commissions), Decimal("0"))
         headers = [
             "| Policy | Policy type | Commission basis | Rate | Commission |",
             "| --- | --- | ---: | ---: | ---: |",
