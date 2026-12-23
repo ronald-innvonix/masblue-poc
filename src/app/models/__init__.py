@@ -7,6 +7,7 @@ from app.models.document_vector_status import DocumentVectorStatus
 from app.models.embedding_model import EmbeddingModel
 from app.models.manual_document import ManualDocument
 from app.models.message import Message
+from app.models.prompt_suggestion_history import PromptSuggestionHistory
 from app.models.public_policy import (
     PublicAgencyPolicyholder,
     PublicAgencyStaff,
@@ -25,6 +26,7 @@ __all__ = [
     "EmbeddingModel",
     "ManualDocument",
     "Message",
+    "PromptSuggestionHistory",
     "PublicAgencyPolicyholder",
     "PublicAgencyStaff",
     "PublicPolicy",

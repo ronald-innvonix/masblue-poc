@@ -92,6 +92,7 @@ _POLICYHOLDER_NAME = re.compile(
     r"(?!this\b|that\b|my\b|your\b|our\b|their\b|the\b|any\b|it\b|same\b|"
     r"which\b|what\b|who\b|where\b|when\b|why\b|above\b|previous\b|prior\b|"
     r"selected\b|current\b|revision\b|version\b|quote\b|quotation\b|"
+    r"review\b|check\b|summari[sz]e\b|find\b|list\b|"
     r"give\b|tell\b|show\b|provide\b|share\b|send\b|policy\b|details\b)"
     r"([A-Z][\w-]*(?:\s+[A-Z][\w-]*){1,3}?)"
     r"(?:['’]s)?(?:\s+(?:amended|updated|revised|renewal|declaration|document|pdf))"
@@ -177,11 +178,24 @@ _CLAIM_COUNT_QUERY = re.compile(
     re.IGNORECASE,
 )
 _CLAIM_STATUS_QUERY = re.compile(
-    r"\bclaim\s+status\b|\bstatus\s+of\s+(?:the\s+)?claims?\b|"
+    r"\bclaim\s+status\b|"
+    r"\bstatus\s+of\s+(?:(?:the|recent|latest|newest)\s+)?claims?\b|"
     r"\b(?:open|working|in\s+progress|paid|approved|under\s+review|review|closed|"
     r"archived?|partial(?:ly)?\s+(?:paid|payment))\s+claims?\b|"
     r"\bclaims?\b.{0,25}\b(?:open|working|in\s+progress|paid|approved|review|closed|"
     r"archived?|partial(?:ly)?\s+(?:paid|payment))\b",
+    re.IGNORECASE,
+)
+_RECENT_CLAIMS_QUERY = re.compile(
+    r"\b(?:recent|latest|most\s+recent|newest)\s+claims?\b|"
+    r"\b(?:recent|latest|most\s+recent|newest)\s+claim\s+activity\b",
+    re.IGNORECASE,
+)
+_RECENT_POLICY_ACTIVITY_QUERY = re.compile(
+    r"\b(?:recent|latest|most\s+recent|newest)\s+policy\s+"
+    r"(?:activity|records?|updates?)\b|"
+    r"\b(?:review|show|list|check|summari[sz]e)\s+(?:the\s+)?"
+    r"(?:recent|latest|most\s+recent|newest)\s+polic(?:y|ies)\b",
     re.IGNORECASE,
 )
 _POLICYHOLDER_CLAIMS_QUERY = re.compile(
@@ -1400,6 +1414,74 @@ class RagService:
         identity = await self._policies.get_user_identity(user_uuid)
         if identity is None:
             raise UnauthorizedError
+
+        if _RECENT_POLICY_ACTIVITY_QUERY.search(message):
+            policies = await self._policies.get_recent_policy_activity(
+                user_id=user_uuid,
+                user_type=identity.user_type,
+                limit=10,
+            )
+            if policies:
+                lines = [
+                    f"- **`{policy.policy_code}`** · **{policy.status.replace('_', ' ').title()}**"
+                    f" · Added {policy.created_at:%m/%d/%Y}"
+                    for policy in policies
+                ]
+                answer = "### Most recently added policy records\n\n" + "\n".join(lines)
+            else:
+                answer = "I found no policy records in the policies available to your account."
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[
+                    {
+                        "citation_id": "DB1",
+                        "source_type": "policy_database",
+                        "fields": ["policy_code", "status", "created_at"],
+                    }
+                ],
+                fallback=answer,
+            )
+
+        if _RECENT_CLAIMS_QUERY.search(message):
+            claim_status = _requested_claim_status(message)
+            claims = await self._policies.get_recent_claims(
+                user_id=user_uuid,
+                user_type=identity.user_type,
+                claim_status=claim_status,
+                limit=10,
+            )
+            claim_label = f"{_claim_status_label(claim_status).lower()} " if claim_status else ""
+            if claims:
+                claim_lines = []
+                for claim in claims:
+                    claim_date = (
+                        f" · {claim.created_at:%m/%d/%Y}" if claim.created_at is not None else ""
+                    )
+                    claim_lines.append(
+                        f"- **{claim.claim_code or 'Claim'}** · Policy `{claim.policy_code}` · "
+                        f"**{_claim_status_label(claim.status)}**{claim_date}"
+                    )
+                answer = (
+                    "### Recent claim statuses (last 90 days)\n\n" + "\n".join(claim_lines)
+                )
+            else:
+                answer = (
+                    f"I found no {claim_label}claims filed in the last 90 days within the "
+                    "policies available to your account."
+                )
+            return RagContext(
+                intent="personal",
+                prompt_context="",
+                citations=[
+                    {
+                        "citation_id": "DB1",
+                        "source_type": "policy_database",
+                        "fields": ["claim_status", "policy_code"],
+                    }
+                ],
+                fallback=answer,
+            )
 
         code_match = _POLICY_CODE.search(message)
         holder_name = _policyholder_name_from_message(message)

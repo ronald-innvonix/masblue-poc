@@ -33,6 +33,8 @@ class Message(UUIDPrimaryKey, Base):
     )
     role: Mapped[MessageRole] = mapped_column(Text, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    thinking_steps: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    suggestions: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     citations: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
     intent: Mapped[str | None] = mapped_column(String(50), nullable=True)
     model_id: Mapped[UUID | None] = mapped_column(

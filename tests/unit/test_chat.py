@@ -1,5 +1,6 @@
 """Unit tests for the stubbed chat API."""
 
+import json
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from uuid import uuid4
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.api.deps import get_chat_service
-from app.llm.base import ModelConfig, TokenUsage
+from app.llm.base import GenerationResult, ModelConfig, TokenUsage
 from app.models.message import Message
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.schemas.common import CurrentUser
@@ -20,8 +21,223 @@ from app.services.chat_service import (
     RESPONSE_LIMIT_REPLY,
     ChatService,
 )
-from app.services.rag_service import RagContext
+from app.services.rag_service import (
+    _PRODUCT_CATALOG_QUERY,
+    _RECENT_CLAIMS_QUERY,
+    _RECENT_POLICY_ACTIVITY_QUERY,
+    RagContext,
+)
 from app.utils.document_text import count_tokens
+
+
+class _PromptSuggestionProvider:
+    """Return a configured selection and retain the prompt for guardrail assertions."""
+
+    def __init__(self, response: str) -> None:
+        self.response = response
+        self.messages: list[Any] = []
+
+    async def generate_with_usage(self, messages: list[Any], config: Any) -> GenerationResult:
+        _ = config
+        self.messages = messages
+        return GenerationResult(self.response)
+
+
+class _PromptSuggestionHistory:
+    """Keep suggestion history behavior observable without a database session."""
+
+    def __init__(self, recent_ids: list[str] | None = None) -> None:
+        self.recent_ids = recent_ids or []
+        self.recorded: list[str] = []
+
+    async def get_recent_ids(self, user_id: Any) -> list[str]:
+        _ = user_id
+        return self.recent_ids
+
+    async def record(self, user_id: Any, suggestion_ids: list[str]) -> None:
+        _ = user_id
+        self.recorded = suggestion_ids
+
+
+@pytest.mark.parametrize("user_type", ["1", "2", "3", "4"])
+def test_every_suggestion_candidate_has_a_supported_role_scoped_route(
+    user_type: str,
+) -> None:
+    """Keep every selectable prompt answerable through a known grounded data path."""
+    candidates = ChatService._suggestion_candidates(user_type, {})
+    groups = ChatService._suggestion_required_groups(user_type)
+
+    assert len(candidates) == len(set(candidates.values()))
+    assert set(candidates) == set().union(*groups)
+    for group_index, group in enumerate(groups):
+        for candidate_id in group:
+            prompt = candidates[candidate_id]
+            if user_type == "4" and group_index == 0:
+                assert "polic" in prompt.casefold()
+                assert not _PRODUCT_CATALOG_QUERY.search(prompt)
+            elif user_type == "4":
+                assert _PRODUCT_CATALOG_QUERY.search(prompt), prompt
+            elif group_index == 0:
+                assert _RECENT_POLICY_ACTIVITY_QUERY.search(prompt), prompt
+            elif group_index == 1:
+                assert _RECENT_CLAIMS_QUERY.search(prompt), prompt
+            else:
+                assert _RECENT_POLICY_ACTIVITY_QUERY.search(prompt) or _RECENT_CLAIMS_QUERY.search(
+                    prompt
+                ), prompt
+
+
+@pytest.mark.asyncio
+async def test_response_endings_use_the_current_role_and_authorized_evidence() -> None:
+    """Ground both separate response endings in the answer's scoped evidence."""
+    provider = _PromptSuggestionProvider(
+        '{"insight":"Among the listed policies, P-01 has the highest premium.",'
+        '"follow_up":"Would you like me to review its coverage details?"}'
+    )
+    service = object.__new__(ChatService)
+    service._provider = provider
+    service._model_config = ModelConfig(model="stub")
+    service._max_input_tokens = 12_000
+    context = RagContext(
+        intent="personal",
+        prompt_context="[C1] P-01 total premium is 5000. [C1] P-02 total premium is 3000.",
+        citations=[{"citation_id": "C1", "source_type": "policy_database"}],
+    )
+
+    insight, follow_up, usage = await service._generate_response_suggestions(
+        message="List my 2026 policies",
+        answer="I found two policies from 2026.",
+        user_type="1",
+        history=[Message(role="user", content="List my 2026 policies")],
+        context=context,
+    )
+    combined = service._append_response_insight("I found two policies from 2026.", insight)
+
+    assert insight == "Among the listed policies, P-01 has the highest premium."
+    assert follow_up == "Would you like me to review its coverage details?"
+    assert combined.endswith(
+        "**Useful insight:** Among the listed policies, P-01 has the highest premium."
+    )
+    assert "Next question" not in combined
+    assert usage is not None
+    payload = json.loads(provider.messages[1].content)
+    assert payload["verified_role"] == "1"
+    assert "P-01 total premium is 5000" in payload["authorized_evidence"]
+
+
+def test_inline_next_question_becomes_a_guarded_structured_suggestion() -> None:
+    answer = (
+        "There are two suspended policies in the recent records.\n\n"
+        "**Next question:** Would you like to see the details for the suspended policies?"
+    )
+    clean_answer, extracted = ChatService._remove_inline_follow_up(answer)
+    context = RagContext(
+        intent="personal",
+        prompt_context="Two suspended policies were found.",
+        citations=[{"citation_id": "C1", "source_type": "policy_database"}],
+    )
+
+    assert clean_answer == "There are two suspended policies in the recent records."
+    assert extracted == "Would you like to see the details for the suspended policies?"
+    assert ChatService._sanitize_extracted_follow_up(
+        extracted,
+        clean_answer,
+        context,
+        "1",
+    ) == extracted
+    assert ChatService._sanitize_extracted_follow_up(
+        extracted,
+        "I couldn't find a matching policy.",
+        context,
+        "1",
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_client_product_suggestion_requires_policy_and_catalog_evidence() -> None:
+    """Do not suggest a product fit when only catalog or policy evidence is present."""
+    provider = _PromptSuggestionProvider(
+        '{"insight":"An optional add-on could complement your current coverage.",'
+        '"follow_up":"Would you like me to compare the available options?"}'
+    )
+    service = object.__new__(ChatService)
+    service._provider = provider
+    service._model_config = ModelConfig(model="stub")
+    service._max_input_tokens = 12_000
+    context = RagContext(
+        intent="product",
+        prompt_context="[C1] Flood coverage can be added to eligible property policies.",
+        citations=[{"citation_id": "C1", "source_type": "policy_type_database"}],
+    )
+
+    insight, follow_up, _ = await service._generate_response_suggestions(
+        message="What add-ons could I consider?",
+        answer="Flood coverage is available for eligible property policies.",
+        user_type="4",
+        history=[],
+        context=context,
+    )
+
+    assert insight is None
+    assert follow_up == "Would you like me to compare the available options?"
+
+    context.citations.append(
+        {
+            "citation_id": "C2",
+            "source_type": "policy_database",
+            "fields": ["policy_insights"],
+        }
+    )
+    supported_insight, _, _ = await service._generate_response_suggestions(
+        message="What add-ons could I consider?",
+        answer="Flood coverage is available for eligible property policies.",
+        user_type="4",
+        history=[],
+        context=context,
+    )
+    assert supported_insight == "An optional add-on could complement your current coverage."
+
+    provider.response = (
+        '{"insight":"You should buy the add-on now.",'
+        '"follow_up":"Would you like me to compare the available options?"}'
+    )
+    purchase_directive, _, _ = await service._generate_response_suggestions(
+        message="What add-ons could I consider?",
+        answer="Flood coverage is available for eligible property policies.",
+        user_type="4",
+        history=[],
+        context=context,
+    )
+    assert purchase_directive is None
+
+
+@pytest.mark.asyncio
+async def test_response_suggestions_skip_no_result_answers() -> None:
+    """Avoid adding engagement text to a response with no matching data."""
+    provider = _PromptSuggestionProvider(
+        '{"insight":"Review a related policy.","follow_up":"Would you like that?"}'
+    )
+    service = object.__new__(ChatService)
+    service._provider = provider
+    service._model_config = ModelConfig(model="stub")
+    service._max_input_tokens = 12_000
+    context = RagContext(
+        intent="personal",
+        prompt_context="",
+        citations=[{"citation_id": "DB1", "source_type": "policy_database"}],
+        fallback="I found no claims in the policies available to your account.",
+    )
+
+    result = await service._generate_response_suggestions(
+        message="Show recent claims",
+        answer=context.fallback or "",
+        user_type="1",
+        history=[],
+        context=context,
+    )
+
+    assert result == (None, None, None)
+    assert provider.messages == []
 
 
 class _StubChatService:
@@ -83,6 +299,176 @@ def test_chat_requires_bearer_token(client: TestClient) -> None:
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+@pytest.mark.asyncio
+async def test_suggestions_llm_selects_only_super_admin_monitoring_prompts() -> None:
+    """Keep LLM-selected super-admin prompts within policy and claim monitoring topics."""
+    provider = _PromptSuggestionProvider(
+        '{"suggestion_ids":["admin_recent_claim_status","admin_policy_user_review",'
+        '"admin_policy_follow_up"]}'
+    )
+    history = _PromptSuggestionHistory()
+    service = object.__new__(ChatService)
+    service._provider = provider
+    service._model_config = ModelConfig(model="stub")
+    service._rag = None
+    service._prompt_suggestion_history = history
+
+    suggestions = await service.generate_suggested_prompts(
+        uuid4(),
+        "1",
+        {"has_accessible_policies": True, "nearest_active_policy_expiry_window": "none"},
+    )
+
+    assert suggestions == [
+        "Check the status of recent claims",
+        "Review the latest policy records across accounts",
+        "Show the latest policy records across accounts",
+    ]
+    assert (
+        "Every candidate has a supported, role-scoped answer path" in provider.messages[0].content
+    )
+    assert "Never write, paraphrase, or modify prompt text" in provider.messages[0].content
+    request = json.loads(provider.messages[1].content)
+    assert request["required_topic_groups"][0] == [
+        "admin_agency_policy_review",
+        "admin_policy_change_review",
+        "admin_policy_renewal_review",
+        "admin_policy_user_review",
+        "admin_policyholder_review",
+    ]
+    assert {item["id"] for item in request["candidates"]} == {
+        "admin_policy_user_review",
+        "admin_policyholder_review",
+        "admin_agency_policy_review",
+        "admin_policy_change_review",
+        "admin_policy_renewal_review",
+        "admin_recent_claim_status",
+        "admin_recent_claim_activity",
+        "admin_open_claims",
+        "admin_claims_needing_review",
+        "admin_claim_status_changes",
+        "admin_policy_follow_up",
+        "admin_claim_follow_up",
+        "admin_agency_monitoring",
+        "admin_recent_policy_activity",
+        "admin_claim_volume",
+    }
+
+
+@pytest.mark.asyncio
+async def test_client_suggestion_selection_requires_policy_and_coverage_topics() -> None:
+    """Reject a client LLM selection that omits the allowed coverage comparison topic."""
+    provider = _PromptSuggestionProvider(
+        '{"suggestion_ids":["client_policy_review","client_new_policy_type",'
+        '"client_policy_status"]}'
+    )
+    service = object.__new__(ChatService)
+    service._provider = provider
+    service._model_config = ModelConfig(model="stub")
+    service._rag = None
+    service._prompt_suggestion_history = _PromptSuggestionHistory()
+
+    suggestions = await service.generate_suggested_prompts(
+        uuid4(),
+        "4",
+        {
+            "has_accessible_policies": True,
+            "nearest_active_policy_expiry_window": "within_30_days",
+        },
+    )
+
+    assert suggestions == [
+        "List my current policies",
+        "Could a new policy type complement my current coverage?",
+        "Compare available policy types and coverage options",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_suggestions_exclude_recent_ids_and_rotate_to_fresh_variants() -> None:
+    """Use alternate approved phrasings before reusing recently shown suggestions."""
+    provider = _PromptSuggestionProvider(
+        '{"suggestion_ids":["admin_policyholder_review",'
+        '"admin_recent_claim_activity","admin_agency_monitoring"]}'
+    )
+    history = _PromptSuggestionHistory(
+        recent_ids=[
+            "admin_policy_user_review",
+            "admin_recent_claim_status",
+            "admin_policy_follow_up",
+        ]
+    )
+    service = object.__new__(ChatService)
+    service._provider = provider
+    service._model_config = ModelConfig(model="stub")
+    service._rag = None
+    service._prompt_suggestion_history = history
+
+    suggestions = await service.generate_suggested_prompts(
+        uuid4(),
+        "1",
+        {"has_accessible_policies": True, "nearest_active_policy_expiry_window": "none"},
+    )
+
+    request = json.loads(provider.messages[1].content)
+    candidate_ids = {item["id"] for item in request["candidates"]}
+    assert "admin_policy_user_review" not in candidate_ids
+    assert "admin_recent_claim_status" not in candidate_ids
+    assert "admin_policy_follow_up" not in candidate_ids
+    assert suggestions == [
+        "Show the most recent policy records across accounts",
+        "Show recent claim activity",
+        "Summarize the latest policy records across accounts",
+    ]
+    assert history.recorded == [
+        "admin_policyholder_review",
+        "admin_recent_claim_activity",
+        "admin_agency_monitoring",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_suggestions_reuse_only_stalest_option_for_depleted_topic() -> None:
+    """Keep other topics fresh when one topic has exhausted its variants."""
+    provider = _PromptSuggestionProvider(
+        '{"suggestion_ids":["admin_policy_user_review",'
+        '"admin_recent_claim_activity","admin_agency_monitoring"]}'
+    )
+    history = _PromptSuggestionHistory(
+        recent_ids=[
+            "admin_policy_user_review",
+            "admin_recent_claim_status",
+            "admin_policy_follow_up",
+            "admin_policyholder_review",
+            "admin_agency_policy_review",
+            "admin_policy_change_review",
+            "admin_policy_renewal_review",
+        ]
+    )
+    service = object.__new__(ChatService)
+    service._provider = provider
+    service._model_config = ModelConfig(model="stub")
+    service._rag = None
+    service._prompt_suggestion_history = history
+
+    await service.generate_suggested_prompts(
+        uuid4(),
+        "1",
+        {"has_accessible_policies": True, "nearest_active_policy_expiry_window": "none"},
+    )
+
+    candidate_ids = {
+        item["id"] for item in json.loads(provider.messages[1].content)["candidates"]
+    }
+    assert "admin_policy_user_review" in candidate_ids
+    assert "admin_policyholder_review" not in candidate_ids
+    assert "admin_agency_policy_review" not in candidate_ids
+    assert "admin_policy_change_review" not in candidate_ids
+    assert "admin_policy_renewal_review" not in candidate_ids
+    assert "admin_recent_claim_activity" in candidate_ids
+    assert "admin_agency_monitoring" in candidate_ids
 
 
 @pytest.mark.parametrize("removed_field", ["intent", "policy_id"])

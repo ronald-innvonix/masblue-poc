@@ -75,6 +75,7 @@ class ClaimSummary:
     claim_type: str | None
     status: str | None
     policy_code: str
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +204,21 @@ class PolicyRepository:
         )
         return matches[0] if matches else None
 
+    async def get_recent_policy_activity(
+        self,
+        *,
+        user_id: UUID,
+        user_type: str,
+        limit: int = 10,
+    ) -> list[PublicPolicy]:
+        """List the newest policy records after applying the caller's role scope."""
+        return await self.find_allowed_policies(
+            user_id=user_id,
+            user_type=user_type,
+            newest_first=True,
+            limit=limit,
+        )
+
     async def find_allowed_policies(
         self,
         *,
@@ -216,6 +232,8 @@ class PolicyRepository:
         active_only: bool = False,
         policy_status: str | None = None,
         newest_first: bool = False,
+        expiry_first: bool = False,
+        expiry_after: datetime | None = None,
         limit: int = 20,
     ) -> list[PublicPolicy]:
         """List matching policies after applying the caller's existing access scope."""
@@ -245,6 +263,8 @@ class PolicyRepository:
             )
         elif active_only:
             query = query.where(func.upper(cast(PublicPolicy.status, String)) == "ACTIVE")
+        if expiry_after is not None:
+            query = query.where(PublicPolicy.expiry_date >= expiry_after)
 
         if user_type == POLICY_HOLDER:
             query = query.where(PublicPolicy.policy_holder_id == user_id)
@@ -267,18 +287,22 @@ class PolicyRepository:
         elif user_type != SUPER_ADMIN:
             return []
 
+        if expiry_first:
+            ordering = (
+                PublicPolicy.expiry_date.asc().nulls_last(),
+                PublicPolicy.created_at.desc(),
+                PublicPolicy.id.desc(),
+            )
+        elif newest_first:
+            ordering = (PublicPolicy.created_at.desc(), PublicPolicy.id.desc())
+        else:
+            ordering = (
+                PublicPolicy.effective_date.asc().nulls_last(),
+                PublicPolicy.created_at.desc(),
+                PublicPolicy.id.desc(),
+            )
         result = await self._session.execute(
-            query.order_by(
-                *(
-                    (PublicPolicy.created_at.desc(), PublicPolicy.id.desc())
-                    if newest_first
-                    else (
-                        PublicPolicy.effective_date.asc().nulls_last(),
-                        PublicPolicy.created_at.desc(),
-                        PublicPolicy.id.desc(),
-                    )
-                )
-            ).limit(max(1, min(limit, 100)))
+            query.order_by(*ordering).limit(max(1, min(limit, 100)))
         )
         return list(result.scalars().all())
 
@@ -642,6 +666,68 @@ class PolicyRepository:
                 claim_type=row["claim_type"],
                 status=row["claim_status"],
                 policy_code=row["policy_code"],
+            )
+            for row in result.mappings().all()
+        ]
+
+    async def get_recent_claims(
+        self,
+        *,
+        user_id: UUID,
+        user_type: str,
+        claim_status: str | None = None,
+        limit: int = 10,
+    ) -> list[ClaimSummary]:
+        """List claims from the last 90 days within the caller's role scope."""
+        if user_type == SUPER_ADMIN:
+            scope = "TRUE"
+        elif user_type == MANAGEMENT_STAFF:
+            scope = (
+                "p.policy_holder_id IN (SELECT aph.user_id "
+                "FROM public.agency_policyholders aph "
+                "JOIN public.agency_staffs staff ON staff.id = aph.staff_id "
+                "WHERE staff.user_id = :user_id AND staff.deleted_at IS NULL "
+                "AND aph.deleted_at IS NULL)"
+            )
+        elif user_type == AGENCY_USER:
+            scope = (
+                "p.agent_id IN (SELECT staff.id FROM public.agency_staffs staff "
+                "WHERE staff.user_id = :user_id AND staff.deleted_at IS NULL)"
+            )
+        elif user_type == POLICY_HOLDER:
+            scope = "p.policy_holder_id = :user_id"
+        else:
+            return []
+
+        status_filter = ""
+        params: dict[str, object] = {
+            "user_id": user_id,
+            "limit": max(1, min(limit, 100)),
+        }
+        if claim_status is not None:
+            status_filter = "AND LOWER(CAST(claim.claim_status AS TEXT)) = :claim_status "
+            params["claim_status"] = claim_status.casefold()
+        result = await self._session.execute(
+            text(
+                "SELECT claim.claims_code, claim.claim_type, "
+                "CAST(claim.claim_status AS TEXT) AS claim_status, "
+                "p.policy_code, claim.created_at "
+                "FROM public.claims claim "
+                "JOIN public.policies p ON p.id = claim.policy_id "
+                "WHERE claim.deleted_at IS NULL AND p.deleted_at IS NULL "
+                "AND claim.created_at >= NOW() - INTERVAL '90 days' "
+                f"{status_filter}AND {scope} "
+                "ORDER BY claim.created_at DESC, claim.id DESC LIMIT :limit"
+            ),
+            params,
+        )
+        return [
+            ClaimSummary(
+                claim_code=row["claims_code"],
+                claim_type=row["claim_type"],
+                status=row["claim_status"],
+                policy_code=row["policy_code"],
+                created_at=row["created_at"],
             )
             for row in result.mappings().all()
         ]

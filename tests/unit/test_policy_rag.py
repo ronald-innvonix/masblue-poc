@@ -16,6 +16,7 @@ from app.models.message import Message
 from app.repositories.chunk_repo import ChunkRepository, RetrievedChunk
 from app.repositories.policy_repo import (
     AgentPolicyCommission,
+    ClaimSummary,
     PolicyMetadata,
     PolicyRepository,
     PublicUserIdentity,
@@ -72,6 +73,99 @@ async def test_policy_question_uses_role_scoped_retrieval_without_endpoint_allow
     assert context.intent == "personal"
     assert context.citations[0]["source_type"] == "policy_document"
     assert context.fallback is None
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_status"),
+    [
+        ("Check the status of recent claims", None),
+        ("Review recent claim activity across accounts", "review"),
+    ],
+)
+async def test_recent_claims_question_uses_role_scoped_claim_lookup(
+    message: str,
+    expected_status: str | None,
+) -> None:
+    """Route recent-claims starters directly to authorized claim data, without a policy ID."""
+    user_id = uuid4()
+
+    class _RecentClaimsRepository:
+        async def get_user_identity(self, requested_user_id: UUID) -> PublicUserIdentity:
+            assert requested_user_id == user_id
+            return PublicUserIdentity(user_type="1", names=())
+
+        async def get_recent_claims(self, **kwargs: Any) -> list[ClaimSummary]:
+            assert kwargs == {
+                "user_id": user_id,
+                "user_type": "1",
+                    "claim_status": expected_status,
+                "limit": 10,
+            }
+            return [
+                ClaimSummary(
+                    claim_code="CLM-15",
+                    claim_type="property",
+                    status="open",
+                    policy_code="P-15-2026-4",
+                    created_at=datetime(2026, 12, 20),
+                )
+            ]
+
+    service = object.__new__(RagService)
+    service._policies = _RecentClaimsRepository()
+    context = await service._prepare_policy_context(
+        message=message,
+        conversation=Conversation(user_id=str(user_id), policy_context={}),
+        user_id=str(user_id),
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.fallback is not None
+    assert "Recent claim statuses (last 90 days)" in context.fallback
+    assert "CLM-15" in context.fallback
+    assert "P-15-2026-4" in context.fallback
+    assert "Open" in context.fallback
+
+
+async def test_recent_policy_activity_suggestion_uses_role_scoped_policy_list() -> None:
+    """Resolve the admin suggestion as a portfolio query, not a policyholder name."""
+    user_id = uuid4()
+
+    class _RecentPolicyRepository:
+        async def get_user_identity(self, requested_user_id: UUID) -> PublicUserIdentity:
+            assert requested_user_id == user_id
+            return PublicUserIdentity(user_type="1", names=())
+
+        async def get_recent_policy_activity(self, **kwargs: Any) -> list[Any]:
+            assert kwargs == {"user_id": user_id, "user_type": "1", "limit": 10}
+            return [
+                SimpleNamespace(
+                    policy_code="P-RECENT-1",
+                    status="ACTIVE",
+                    created_at=datetime(2026, 12, 20),
+                )
+            ]
+
+    message = "Review recent policy activity across users"
+    assert _policyholder_name_from_message(message) is None
+    service = object.__new__(RagService)
+    service._policies = _RecentPolicyRepository()
+    context = await service.prepare_context(
+        message=message,
+        conversation=Conversation(user_id=str(user_id), policy_context={}),
+        user_id=str(user_id),
+        intent_hint="personal",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.fallback is not None
+    assert "Most recently added policy records" in context.fallback
+    assert "P-RECENT-1" in context.fallback
+    assert "Active" in context.fallback
 
 
 @pytest.mark.parametrize(
@@ -460,6 +554,39 @@ async def test_super_admin_policy_query_uses_role_scoped_repository() -> None:
     assert "FROM public.policies" in statement
     assert "agency_staffs" not in statement
     assert "agency_policyholders" not in statement
+
+
+@pytest.mark.parametrize(
+    ("user_type", "scope_fragment"),
+    [
+        ("1", "AND TRUE"),
+        ("2", "public.agency_policyholders"),
+        ("3", "p.agent_id IN"),
+        ("4", "p.policy_holder_id = :user_id"),
+    ],
+)
+async def test_recent_claim_query_enforces_the_callers_role_scope(
+    user_type: str,
+    scope_fragment: str,
+) -> None:
+    """Apply role access and a bounded 90-day window to recent claims."""
+    fake_session = _FakeSession()
+    repository = PolicyRepository(fake_session)  # type: ignore[arg-type]
+    user_id = uuid4()
+
+    await repository.get_recent_claims(
+        user_id=user_id,
+        user_type=user_type,
+        claim_status="open",
+    )
+
+    statement, params = fake_session.statements[0]
+    assert "FROM public.claims claim" in statement
+    assert "claim.created_at >= NOW() - INTERVAL '90 days'" in statement
+    assert scope_fragment in statement
+    assert "claim_status" in params
+    assert params["user_id"] == user_id
+    assert params["limit"] == 10
 
 
 async def test_policyholder_search_is_exact_and_active_only() -> None:

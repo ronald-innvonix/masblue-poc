@@ -35,13 +35,20 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """Return a Markdown assistant reply and validated retrieval citations."""
+    """Return a Markdown assistant reply and its grounded follow-up prompts."""
 
     conversation_id: UUID | None
     message: str
+    suggestions: list[str] = Field(default_factory=list)
     content_format: Literal["markdown"] = "markdown"
     intent: str | None = None
     citations: list[dict[str, Any]] | None = None
+
+
+class PromptSuggestionsResponse(BaseModel):
+    """Three role-aware prompts for starting a new chat."""
+
+    suggestions: list[str] = Field(min_length=3, max_length=3)
 
 
 class MessageItem(BaseModel):
@@ -52,6 +59,8 @@ class MessageItem(BaseModel):
     id: UUID
     role: str
     content: str
+    thinking_steps: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
     citations: list[dict[str, Any]] | None
     intent: str | None
     input_tokens: int | None

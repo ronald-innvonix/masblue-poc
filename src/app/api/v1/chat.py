@@ -2,11 +2,12 @@
 
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
 import structlog
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +28,7 @@ from app.schemas.chat import (
     ConversationMessagesResponse,
     ConversationsResponse,
     MessageItem,
+    PromptSuggestionsResponse,
 )
 from app.schemas.common import CurrentUser
 from app.services.chat_service import ChatService
@@ -58,6 +60,7 @@ async def get_verified_chat_user(
         user_id=stable_user_id,
         claims=user.claims,
         database_user_id=stable_user_id,
+        user_type=identity.user_type,
     )
 
 
@@ -94,6 +97,57 @@ async def get_conversations(
     )
 
 
+@router.get("/suggestions", response_model=PromptSuggestionsResponse)
+async def get_prompt_suggestions(
+    user: Annotated[CurrentUser, Depends(get_verified_chat_user)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
+    public_session: Annotated[AsyncSession, Depends(get_public_db)],
+    response: Response,
+) -> PromptSuggestionsResponse:
+    """Generate new-chat prompts from the verified role and its authorized data scope."""
+    user_id = UUID(user.user_id)
+    policies = PolicyRepository(public_session)
+    identity = await policies.get_user_identity(user_id)
+    if identity is None:
+        raise UnauthorizedError
+
+    accessible = await policies.find_allowed_policies(
+        user_id=user_id,
+        user_type=identity.user_type,
+        limit=1,
+    )
+    now = datetime.now(UTC)
+    next_expiring = await policies.find_allowed_policies(
+        user_id=user_id,
+        user_type=identity.user_type,
+        active_only=True,
+        expiry_first=True,
+        expiry_after=now,
+        limit=1,
+    )
+    expiry_window = "none"
+    if next_expiring and next_expiring[0].expiry_date is not None:
+        days_until_expiry = (next_expiring[0].expiry_date.date() - now.date()).days
+        if days_until_expiry <= 30:
+            expiry_window = "within_30_days"
+        elif days_until_expiry <= 90:
+            expiry_window = "within_90_days"
+        else:
+            expiry_window = "over_90_days"
+
+    suggestions = await service.generate_suggested_prompts(
+        user_id,
+        identity.user_type,
+        {
+            "has_accessible_policies": bool(accessible),
+            "has_active_policy_expiring": bool(next_expiring),
+            "nearest_active_policy_expiry_window": expiry_window,
+        },
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return PromptSuggestionsResponse(suggestions=suggestions)
+
+
 @router.get("/{conversation_id}/messages", response_model=ConversationMessagesResponse)
 async def get_conversation_messages(
     conversation_id: UUID,
@@ -115,19 +169,24 @@ async def get_conversation_messages(
         offset=(page - 1) * page_size,
         limit=page_size,
     )
-    public_messages = [
-        MessageItem.model_validate(item).model_copy(
-            update={
-                "content": (
-                    ChatService.sanitize_public_answer(item.content, item.citations)
-                    if item.role == "assistant"
-                    else item.content
-                ),
-                "citations": ChatService.sanitize_public_citations(item.citations),
-            }
+    public_messages = []
+    for item in messages:
+        public_messages.append(
+            MessageItem.model_validate(item).model_copy(
+                update={
+                    "content": (
+                        ChatService.sanitize_public_answer(item.content, item.citations)
+                        if item.role == "assistant"
+                        else item.content
+                    ),
+                    "suggestions": [
+                        ChatService.sanitize_public_answer(suggestion, item.citations)
+                        for suggestion in (item.suggestions or [])
+                    ],
+                    "citations": ChatService.sanitize_public_citations(item.citations),
+                }
+            )
         )
-        for item in messages
-    ]
     return ConversationMessagesResponse(
         conversation_id=conversation_id,
         page=page,
@@ -144,7 +203,7 @@ async def chat(
     service: Annotated[ChatService, Depends(get_chat_service)],
 ) -> ChatResponse:
     """Return an assistant reply for an authenticated request."""
-    conversation_id, answer, intent, citations = await service.generate_reply(
+    conversation_id, answer, intent, citations, suggestions = await service.generate_reply(
         payload.message,
         user,
         payload.conversation_id,
@@ -154,6 +213,7 @@ async def chat(
     return ChatResponse(
         conversation_id=conversation_id,
         message=answer,
+        suggestions=suggestions,
         intent=intent,
         citations=ChatService.sanitize_public_citations(citations),
     )
