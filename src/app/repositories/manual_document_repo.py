@@ -223,6 +223,7 @@ class ManualDocumentRepository:
         version: str,
         content_hash: str,
         token_count: int,
+        source_file: bytes | None = None,
     ) -> tuple[ManualDocument, bool]:
         """Create or update one manual and report whether its content changed."""
         document = await self.get_by_flow_key(flow_key)
@@ -230,6 +231,7 @@ class ManualDocumentRepository:
             document is not None
             and document.content_hash == content_hash
             and document.module_content == module_content
+            and document.source_file == source_file
         ):
             return document, False
         if document is None:
@@ -241,6 +243,7 @@ class ManualDocumentRepository:
                 version=version,
                 content_hash=content_hash,
                 token_count=token_count,
+                source_file=source_file,
             )
             self._session.add(document)
         else:
@@ -250,5 +253,6 @@ class ManualDocumentRepository:
             document.version = version
             document.content_hash = content_hash
             document.token_count = token_count
+            document.source_file = source_file
         await self._session.flush()
         return document, True

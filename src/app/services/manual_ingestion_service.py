@@ -24,6 +24,7 @@ from app.utils.document_text import (
     pdf_extraction_hash,
     pdf_pages,
     redact_pii,
+    structured_manual_chunks,
 )
 
 MAX_PDF_BYTES = 30 * 1024 * 1024
@@ -80,6 +81,7 @@ class ManualIngestionService:
             version=version,
             content_hash=content_hash,
             token_count=count_tokens(canonical),
+            source_file=None,
         )
         await self._session.commit()
         ready = await self._index_document(document.id, content_hash, changed)
@@ -116,6 +118,12 @@ class ManualIngestionService:
                 embedding_model_id=self._embedding.model_id,
             )
             if status is not None and status.status == "ready":
+                existing.source_file = pdf_bytes
+                existing.module_content = {
+                    **existing.module_content,
+                    "source_filename": filename[:255],
+                }
+                await self._session.commit()
                 yield {
                     "type": "extraction_resumed",
                     "page_count": existing.module_content.get("page_count", 0),
@@ -289,6 +297,7 @@ class ManualIngestionService:
             version=version,
             content_hash=content_hash,
             token_count=count_tokens("\n".join(text for _, text in page_text)),
+            source_file=pdf_bytes,
         )
         await self._session.commit()
         yield {
@@ -375,12 +384,20 @@ class ManualIngestionService:
         document = await self._manuals.get_by_id(document_id)
         if document is None:
             raise AppError("MANUAL_NOT_FOUND", "Manual document not found", 404)
-        page_text = _manual_pages(document.module_content)
-        raw_chunks = chunks_from_pages(page_text)
+        is_pdf = document.module_content.get("source_format") == "pdf"
+        if is_pdf:
+            raw_chunks = [
+                (text, page, section, {})
+                for text, page, section in chunks_from_pages(
+                    _manual_pages(document.module_content)
+                )
+            ]
+        else:
+            raw_chunks = structured_manual_chunks(document.module_content)
         if not raw_chunks:
             raise AppError("EMPTY_MANUAL", "Manual contains no searchable text", 422)
         legacy_pdf_hash = None
-        if document.module_content.get("source_format") == "pdf":
+        if is_pdf:
             legacy_pdf_hash = hashlib.sha256(
                 json.dumps(
                     document.module_content,
@@ -459,10 +476,16 @@ class ManualIngestionService:
                 text,
                 page,
                 section,
-                {"title": document.title, "flow_key": document.flow_key},
+                {
+                    "title": document.title,
+                    "flow_key": document.flow_key,
+                    "version": document.version,
+                    "source_format": "pdf" if is_pdf else "structured_manual",
+                    **location,
+                },
                 count_tokens(text),
             )
-            for text, page, section in raw_chunks
+            for text, page, section, location in raw_chunks
         ]
         cursor = completed_chunks
         while cursor < len(raw_chunks):

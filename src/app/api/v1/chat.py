@@ -4,6 +4,7 @@ import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Annotated
+from urllib.parse import quote
 from uuid import UUID
 
 import structlog
@@ -15,6 +16,7 @@ from app.api.deps import (
     get_chat_service,
     get_conversation_service,
     get_current_user,
+    get_manual_query_service,
     rate_limit_placeholder,
 )
 from app.core.exceptions import AppError, UnauthorizedError
@@ -33,6 +35,7 @@ from app.schemas.chat import (
 from app.schemas.common import CurrentUser
 from app.services.chat_service import ChatService
 from app.services.conversation_service import ConversationService
+from app.services.manual_query_service import ManualQueryService
 
 logger = structlog.get_logger(__name__)
 
@@ -61,6 +64,52 @@ async def get_verified_chat_user(
         claims=user.claims,
         database_user_id=stable_user_id,
         user_type=identity.user_type,
+    )
+
+
+@router.get("/sources/manuals/{document_id}")
+async def open_manual_source(
+    document_id: UUID,
+    _user: Annotated[CurrentUser, Depends(get_verified_chat_user)],
+    service: Annotated[ManualQueryService, Depends(get_manual_query_service)],
+) -> Response:
+    """Open an authenticated published manual as its original PDF or structured JSON."""
+    document = await service.get_published_source(document_id)
+    source_format = document.module_content.get("source_format")
+    if source_format == "pdf":
+        if document.source_file is None:
+            raise AppError(
+                "MANUAL_SOURCE_UNAVAILABLE",
+                "The original PDF is unavailable. Re-upload this manual to enable its source link.",
+                410,
+            )
+        filename = str(document.module_content.get("source_filename") or "manual.pdf")
+        safe_filename = filename.replace("\r", "").replace("\n", "").replace('"', "")
+        return Response(
+            content=document.source_file,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": (
+                    f"inline; filename=\"manual.pdf\"; filename*=UTF-8''{quote(safe_filename)}"
+                ),
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    return Response(
+        content=json.dumps(
+            {
+                "document_id": str(document.id),
+                "title": document.title,
+                "flow_key": document.flow_key,
+                "version": document.version,
+                "source_format": "structured_manual",
+                "content": document.module_content,
+            },
+            ensure_ascii=False,
+        ),
+        media_type="application/json",
+        headers={"Cache-Control": "private, no-store"},
     )
 
 

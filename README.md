@@ -129,9 +129,15 @@ policy authorization. Mixed help and policy questions retrieve each source separ
 and answer only the portions supported by that source. Policyholder access is limited to their own
 policies; management and agency staff retain their assigned-policy scopes; super admins retain their
 existing broader access. Policy lookup accepts policyholder names in possessive and `for <name>`
-phrases, policy codes, year filters, and active/current-state wording. When a name matches multiple
+phrases, policy codes, year filters, active/current-state wording, and natural-language requests for
+recent policy lists such as “last five purchased policies.” Recent list limits are honored up to 20
+and records are ordered by creation time; the repository still applies the caller's role scope.
+Polite wording, forceful wording, capitalization, punctuation, and minor `policy` spelling mistakes
+do not change the retrieval route. When a name matches multiple
 holders or policies, the assistant shows a short, role-authorized numbered list and carries the
-original question forward when the user chooses an option. It can then narrow visible quotation,
+original question forward when the user chooses an option. If a policy question does not identify a
+specific record, the assistant searches the user's authorized scope and shows up to five recent
+matching policies to choose from instead of asking for a policy ID first. It can then narrow visible quotation,
 questionnaire, and declaration files and ask the user to choose when several files match. Numeric
 revision requests match labels such as `Revision 1` or `R1`; short numbered replies resolve the
 current clarification. Retrieval uses a more permissive relevance cutoff
@@ -154,7 +160,8 @@ the assistant's streamed `token` events.
 
 Manual ingestion is available at `POST /api/v1/manuals` (JSON) and `POST /api/v1/manuals/pdf`
 (multipart form). Both routes require an active, unblocked super admin. PDF uploads are converted to
-page text and optional image descriptions; the original binary is not retained. The PDF route streams
+page text and optional image descriptions; the uploaded PDF is retained on its manual record so
+authenticated chat citations can open the original at the cited page. The PDF route streams
 Server-Sent Events (`text/event-stream`) for page and image progress, saved document state, chunk
 counts, active embedding-model state, failures, and completion. Clients should use `fetch()` and
 consume the response body stream because the upload is a multipart `POST`. Each embedding batch is

@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Iterable
 from functools import lru_cache
 from io import BytesIO
@@ -207,3 +208,87 @@ def _section_reference(value: str) -> str:
         if 2 <= len(candidate) <= 150 and (candidate.isupper() or candidate[:1].isdigit()):
             return candidate
     return "Document text"
+
+
+def structured_manual_chunks(
+    content: dict[str, Any],
+    *,
+    max_tokens: int = 700,
+    overlap_tokens: int = 80,
+) -> list[tuple[str, None, str, dict[str, Any]]]:
+    """Chunk authored manual JSON within its section and retain a stable location."""
+    sections: list[tuple[str, str, str]] = []
+    ignored_keys = {"id", "key", "slug", "section_id", "step_id"}
+    title_keys = ("title", "heading", "name", "label", "step_title", "section_title")
+    id_keys = ("section_id", "step_id", "id", "key", "slug")
+
+    def walk(value: Any, path: tuple[str, ...], stable_id: str | None = None) -> None:
+        if isinstance(value, dict):
+            heading = next(
+                (str(value[key]).strip() for key in title_keys if isinstance(value.get(key), str)
+                 and value[key].strip()),
+                None,
+            )
+            explicit_id = next(
+                (str(value[key]).strip() for key in id_keys if isinstance(value.get(key), str)
+                 and value[key].strip()),
+                None,
+            )
+            current_path = path + ((heading,) if heading and heading.casefold() not in {
+                part.casefold() for part in path
+            } else ())
+            for key, child in value.items():
+                if key in ignored_keys or (key in title_keys and isinstance(child, str)):
+                    continue
+                label = _humanize_key(key)
+                if isinstance(child, str) and child.strip():
+                    section_path = current_path + ((label,) if label.casefold() not in {
+                        part.casefold() for part in current_path
+                    } else ())
+                    section_id = explicit_id or _stable_location_id(section_path)
+                    sections.append((" / ".join(section_path) or label, section_id, child.strip()))
+                elif isinstance(child, (dict, list)):
+                    next_path = current_path
+                    if label.casefold() not in {part.casefold() for part in current_path}:
+                        next_path += (label,)
+                    walk(child, next_path, explicit_id or stable_id)
+                elif isinstance(child, int | float | bool):
+                    section_path = current_path + (label,)
+                    sections.append((" / ".join(section_path), explicit_id or _stable_location_id(section_path), str(child)))
+        elif isinstance(value, list):
+            for index, child in enumerate(value, start=1):
+                indexed_path = path + (f"Step {index}",) if len(value) > 1 else path
+                walk(child, indexed_path, stable_id)
+        elif isinstance(value, str) and value.strip():
+            section_path = path or ("Manual content",)
+            sections.append((" / ".join(section_path), stable_id or _stable_location_id(section_path), value.strip()))
+
+    walk(content, ())
+    result: list[tuple[str, None, str, dict[str, Any]]] = []
+    for heading_path, section_id, text_value in sections:
+        for text_chunk, _, _ in chunks_from_pages(
+            [(1, redact_pii(text_value, ()))],
+            max_tokens=max_tokens,
+            overlap_tokens=overlap_tokens,
+        ):
+            result.append(
+                (
+                    text_chunk,
+                    None,
+                    heading_path[:150],
+                    {"section_id": section_id, "heading_path": heading_path.split(" / ")},
+                )
+            )
+    return result
+
+
+def _humanize_key(value: str) -> str:
+    """Turn JSON field names into short readable source-location labels."""
+    return re.sub(r"\s+", " ", re.sub(r"[_-]+", " ", value)).strip().title() or "Section"
+
+
+def _stable_location_id(path: tuple[str, ...]) -> str:
+    """Create a URL-safe deterministic fallback anchor for legacy manual JSON."""
+    value = unicodedata.normalize("NFKD", ".".join(path)).encode("ascii", "ignore").decode()
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value).strip("-").lower()
+    return slug[:120] or "manual-content"

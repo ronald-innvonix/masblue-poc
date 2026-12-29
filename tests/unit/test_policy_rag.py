@@ -25,16 +25,20 @@ from app.repositories.product_quote_repo import ProductQuoteRepository
 from app.services.manual_ingestion_service import ManualIngestionService
 from app.services.rag_service import (
     _LATEST_REQUEST,
+    _PERSONAL_RECORD_QUERY,
     _POLICY_CODE,
     _POLICYHOLDER_NAME,
     _QUOTE_CODE,
+    _RECENT_POLICY_ACTIVITY_QUERY,
     _REVISION_LABEL,
     RagContext,
     RagService,
     _agent_name_from_message,
     _format_policy_metadata,
+    _normalize_policy_query,
     _policyholder_name_from_message,
     _requested_metadata_fields,
+    _requested_policy_limit,
 )
 from app.utils.document_text import chunks_from_pages
 
@@ -163,9 +167,66 @@ async def test_recent_policy_activity_suggestion_uses_role_scoped_policy_list() 
     )
 
     assert context.fallback is not None
-    assert "Most recently added policy records" in context.fallback
+    assert "Most recently recorded policies (up to 10)" in context.fallback
     assert "P-RECENT-1" in context.fallback
     assert "Active" in context.fallback
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_limit", "user_type"),
+    [
+        ("give me list of last 5 purchased polices", 5, "1"),
+        ("Could you please show my last five policies?", 5, "4"),
+        ("LIST MY LAST 3 POLICIES NOW!!!", 3, "2"),
+        ("Please list the five most recent purchased policies", 5, "3"),
+    ],
+)
+async def test_recent_policy_lists_are_tone_and_typo_tolerant(
+    message: str,
+    expected_limit: int,
+    user_type: str,
+) -> None:
+    """Keep natural, polite, forceful and mildly misspelled list requests on the same path."""
+    user_id = uuid4()
+    seen_limits: list[int] = []
+
+    class _RecentPolicyRepository:
+        async def get_user_identity(self, requested_user_id: UUID) -> PublicUserIdentity:
+            assert requested_user_id == user_id
+            return PublicUserIdentity(user_type=user_type, names=())
+
+        async def get_recent_policy_activity(self, **kwargs: Any) -> list[Any]:
+            assert kwargs["user_id"] == user_id
+            assert kwargs["user_type"] == user_type
+            seen_limits.append(kwargs["limit"])
+            return [
+                SimpleNamespace(
+                    policy_code="P-RECENT-1",
+                    status="ACTIVE",
+                    created_at=datetime(2026, 12, 20),
+                )
+            ]
+
+    normalized = _normalize_policy_query(message)
+    assert _RECENT_POLICY_ACTIVITY_QUERY.search(normalized)
+    assert _requested_policy_limit(normalized) == expected_limit
+
+    service = object.__new__(RagService)
+    service._policies = _RecentPolicyRepository()
+    context = await service.prepare_context(
+        message=message,
+        conversation=Conversation(user_id=str(user_id), policy_context={}),
+        user_id=str(user_id),
+        intent_hint="personal",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.fallback is not None
+    assert f"up to {expected_limit}" in context.fallback
+    assert "P-RECENT-1" in context.fallback
+    assert seen_limits == [expected_limit]
 
 
 @pytest.mark.parametrize(
@@ -1105,8 +1166,8 @@ async def test_empty_help_retrieval_uses_polite_generated_reply_path() -> None:
     assert context.scope_notice is not None
 
 
-async def test_generic_premium_question_without_policy_scope_asks_for_a_reference() -> None:
-    """Do not guess a super-admin policy when a generic policy query has no selector."""
+async def test_generic_policy_question_without_matches_explains_no_records() -> None:
+    """Give a grounded no-records answer rather than asking for an arbitrary policy ID."""
     service = object.__new__(RagService)
     service._policies = _NoMatchingPolicy()
     service._session = _CommitCounter()
@@ -1124,7 +1185,62 @@ async def test_generic_premium_question_without_policy_scope_asks_for_a_referenc
 
     assert context.intent == "personal"
     assert context.fallback is not None
-    assert "Which policy would you like me to check?" in context.fallback
+    assert "I couldn’t find an accessible policy" in context.fallback
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["Can you tell me about my policies?", "What have I purchased?"],
+)
+async def test_generic_super_admin_policy_question_shows_recent_authorized_choices(
+    message: str,
+) -> None:
+    """Resolve an open-ended policy request into recent choices within the admin's scope."""
+    user_id = uuid4()
+    holder_ids = [uuid4(), uuid4()]
+    policies = [
+        SimpleNamespace(
+            id=uuid4(),
+            policy_holder_id=holder_id,
+            policy_code=f"P-CHOICE-{index}",
+            status="ACTIVE",
+            effective_date=datetime(2026, 1, index),
+            expiry_date=datetime(2027, 1, index),
+        )
+        for index, holder_id in enumerate(holder_ids, start=1)
+    ]
+
+    class _ScopedPolicies:
+        async def get_user_identity(self, requested_user_id: UUID) -> PublicUserIdentity:
+            if requested_user_id == user_id:
+                return PublicUserIdentity(user_type="1", names=())
+            holder_number = holder_ids.index(requested_user_id) + 1
+            return PublicUserIdentity(user_type="4", names=(f"Holder {holder_number}",))
+
+        async def find_allowed_policies(self, **kwargs: Any) -> list[Any]:
+            assert kwargs["user_id"] == user_id
+            assert kwargs["user_type"] == "1"
+            assert kwargs["newest_first"] is True
+            return policies
+
+    service = object.__new__(RagService)
+    service._policies = _ScopedPolicies()
+    service._session = _CommitCounter()
+    assert _PERSONAL_RECORD_QUERY.search(message) or "policies" in message
+    context = await service.prepare_context(
+        message=message,
+        conversation=Conversation(user_id=str(user_id), policy_context={}),
+        user_id=str(user_id),
+        intent_hint="personal",
+        policy_id=None,
+        revision_id=None,
+        revision_label=None,
+    )
+
+    assert context.fallback is not None
+    assert "I found several matching policies" in context.fallback
+    assert "P-CHOICE-1" in context.fallback
+    assert "P-CHOICE-2" in context.fallback
 
 
 async def test_complete_policy_metadata_answer_skips_document_embedding() -> None:

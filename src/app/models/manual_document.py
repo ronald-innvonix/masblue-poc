@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, Integer, String, func, text
+from sqlalchemy import DateTime, Integer, LargeBinary, String, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,6 +19,7 @@ class ManualDocument(UUIDPrimaryKey, Base):
     product_type: Mapped[str] = mapped_column(String(50), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     module_content: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    source_file: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     version: Mapped[str] = mapped_column(
         String(20),
         server_default=text("'1.0'"),

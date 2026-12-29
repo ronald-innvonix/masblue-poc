@@ -93,3 +93,10 @@ class ManualQueryService:
                 vector_status.last_progress_at if vector_status is not None else None
             ),
         )
+
+    async def get_published_source(self, document_id: UUID) -> ManualDocument:
+        """Return source material only when the manual is published for chat users."""
+        document = await self._manuals.get_by_id(document_id)
+        if document is None or document.status != "published":
+            raise AppError("MANUAL_NOT_FOUND", "Manual source not found", 404)
+        return document

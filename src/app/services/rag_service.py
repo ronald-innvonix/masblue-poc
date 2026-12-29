@@ -43,6 +43,7 @@ from app.utils.document_text import (
     pdf_extraction_hash,
     pdf_pages,
     redact_pii,
+    structured_manual_chunks,
 )
 
 logger = structlog.get_logger(__name__)
@@ -50,6 +51,12 @@ _PERSONAL_TERMS = re.compile(
     r"\b(my policy|my coverage|my deductible|my declaration|my premium|policy number|"
     r"polic(?:y|ies|e?s)|premium|coverage|deductible|endorsement|declaration|revision|claim|insured|"
     r"quotation|quote|questionnaire|payment method|additional insured|liabilit(?:y|ies))\b",
+    re.IGNORECASE,
+)
+_PERSONAL_RECORD_QUERY = re.compile(
+    r"\b(?:what|which|show|list|tell\s+me|give\s+me|how\s+many)\b.{0,80}"
+    r"\b(?:i|my|we|our)\b.{0,40}\b(?:buy|bought|purchase|purchased|own|owned|"
+    r"hold|held|insure|insured|paid\s+for)\b",
     re.IGNORECASE,
 )
 _PERSON_PRONOUN = re.compile(r"\b(?:he|she|they|him|her|them|his|hers|their|theirs)\b", re.I)
@@ -192,12 +199,41 @@ _RECENT_CLAIMS_QUERY = re.compile(
     re.IGNORECASE,
 )
 _RECENT_POLICY_ACTIVITY_QUERY = re.compile(
+    r"\b(?:last|latest|most\s+recent(?:ly)?|newest)\s+"
+    r"(?:(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?"
+    r"(?:(?:purchased|bought|owned|issued|recorded)\s+)?polic(?:y|ies)\b|"
+    r"\b(?:last|latest|most\s+recent(?:ly)?|newest)\s+"
+    r"(?:(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?"
+    r"polic(?:y|ies)\b.{0,30}\b(?:purchased|bought|owned|issued)\b|"
+    r"\b(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:most\s+recent(?:ly)?|latest|newest)\s+"
+    r"(?:(?:purchased|bought|owned|issued)\s+)?polic(?:y|ies)\b|"
+    r"\b(?:purchased|bought|owned)\s+polic(?:y|ies)\b|"
     r"\b(?:recent|latest|most\s+recent|newest)\s+policy\s+"
     r"(?:activity|records?|updates?)\b|"
     r"\b(?:review|show|list|check|summari[sz]e)\s+(?:the\s+)?"
     r"(?:recent|latest|most\s+recent|newest)\s+polic(?:y|ies)\b",
     re.IGNORECASE,
 )
+_POLICY_RESULT_COUNT = re.compile(
+    r"\b(?:last|latest|newest|most\s+recent(?:ly)?)\s+"
+    r"(?P<count>\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\b|"
+    r"\b(?P<count_before>\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
+    r"(?:most\s+recent|latest|newest)\b",
+    re.IGNORECASE,
+)
+_POLICY_COUNT_WORDS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
 _POLICYHOLDER_CLAIMS_QUERY = re.compile(
     r"\b(?:any|made|filed|have|has)\b.{0,50}\bclaims?\b|\bclaims?\b.{0,50}\b"
     r"(?:any|made|filed|under\s+(?:any|all)\s+(?:his|her|their|the user's?)\s+polic)",
@@ -382,6 +418,25 @@ def _requested_policy_year(message: str) -> int | None:
     normalized = _REVISION_LABEL.sub(" ", normalized)
     year_match = _POLICY_YEAR.search(normalized)
     return int(year_match.group(1)) if year_match else None
+
+
+def _normalize_policy_query(message: str) -> str:
+    """Normalize common policy-list typos without changing the user's stored message."""
+    normalized = " ".join(message.casefold().split())
+    normalized = re.sub(r"\bpolices\b|\bpolicys\b", "policies", normalized)
+    return normalized
+
+
+def _requested_policy_limit(message: str, *, default: int = 10) -> int:
+    """Read a requested recent-policy count and cap it to the repository's safe range."""
+    match = _POLICY_RESULT_COUNT.search(message)
+    if match is None:
+        return default
+    raw_count = match.group("count") or match.group("count_before")
+    if raw_count is None:
+        return default
+    count = _POLICY_COUNT_WORDS.get(raw_count, 0) if raw_count.isalpha() else int(raw_count)
+    return max(1, min(count, 20))
 
 
 def _requested_policy_status(message: str) -> str | None:
@@ -596,6 +651,7 @@ class RagService:
         history: list[Message] | None = None,
     ) -> RagContext:
         """Resolve the turn intent, enforce source scope, and return grounded evidence."""
+        policy_query = _normalize_policy_query(message)
         greeting = _GREETING_QUERY.fullmatch(message)
         if greeting:
             # Let the chat model answer conversationally; its prompt supplies only the
@@ -635,6 +691,8 @@ class RagService:
         )
         has_personal_intent = (
             has_policy_selector
+            or bool(_RECENT_POLICY_ACTIVITY_QUERY.search(policy_query))
+            or bool(_PERSONAL_RECORD_QUERY.search(message))
             or purchased_policy_type_question
             or bool(_POLICYHOLDER_POLICY_LIST_QUERY.search(message))
             or policy_quote_id_question
@@ -1407,6 +1465,7 @@ class RagService:
         history: list[Message] | None = None,
     ) -> RagContext:
         """Authorize a policy selection, persist its revision, and retrieve declaration text."""
+        policy_query = _normalize_policy_query(message)
         try:
             user_uuid = UUID(user_id)
         except ValueError as exc:
@@ -1415,11 +1474,12 @@ class RagService:
         if identity is None:
             raise UnauthorizedError
 
-        if _RECENT_POLICY_ACTIVITY_QUERY.search(message):
+        if _RECENT_POLICY_ACTIVITY_QUERY.search(policy_query):
+            policy_limit = _requested_policy_limit(policy_query)
             policies = await self._policies.get_recent_policy_activity(
                 user_id=user_uuid,
                 user_type=identity.user_type,
-                limit=10,
+                limit=policy_limit,
             )
             if policies:
                 lines = [
@@ -1427,7 +1487,10 @@ class RagService:
                     f" · Added {policy.created_at:%m/%d/%Y}"
                     for policy in policies
                 ]
-                answer = "### Most recently added policy records\n\n" + "\n".join(lines)
+                answer = (
+                    f"### Most recently recorded policies (up to {policy_limit})\n\n"
+                    + "\n".join(lines)
+                )
             else:
                 answer = "I found no policy records in the policies available to your account."
             return RagContext(
@@ -1606,37 +1669,6 @@ class RagService:
             except (ValueError, TypeError):
                 requested_policy_id = None
 
-        if (
-            identity.user_type == SUPER_ADMIN
-            and requested_policy_id is None
-            and not code_match
-            and not holder_name
-        ):
-            conversation.policy_context = {
-                **context,
-                "pending_selection": {"kind": "holder", "query": message},
-            }
-            await self._session.commit()
-            if policy_year is not None or active_only or policy_status is not None:
-                return RagContext(
-                    intent="personal",
-                    prompt_context="",
-                    citations=[],
-                    fallback=(
-                        "Which policyholder should I check? A name is enough; I’ll narrow the "
-                        "matching policies by year and status, then ask you to choose if needed."
-                    ),
-                )
-            return RagContext(
-                intent="personal",
-                prompt_context="",
-                citations=[],
-                fallback=(
-                    "Which policy would you like me to check? A policyholder’s name, policy ID, "
-                    "or another reference will help me find the right record."
-                ),
-            )
-
         policy_code = code_match.group(0) if code_match else None
         selected_holder = context.get("selected_holder_id") or context.get("policy_holder_id")
         matching_holders: list[Any] = []
@@ -1671,7 +1703,15 @@ class RagService:
                 policy_year=policy_year,
                 active_only=active_only,
                 policy_status=policy_status,
-                newest_first=use_latest and len(matching_holders) <= 1,
+                newest_first=(
+                    use_latest
+                    or (
+                        requested_policy_id is None
+                        and policy_code is None
+                        and holder_name is None
+                    )
+                )
+                and len(matching_holders) <= 1,
                 limit=21,
             )
         else:
@@ -2779,7 +2819,10 @@ class RagService:
                 for page in pdf_pages_value
                 if isinstance(page, dict) and isinstance(page.get("page_number"), int)
             ]
-            raw_chunks = chunks_from_pages(pages)
+            raw_chunks = [
+                (value, page, section, {})
+                for value, page, section in chunks_from_pages(pages)
+            ]
         elif module_content.get("source_format") == "pdf":
             previous_model_id = await self._statuses.get_ready_model_id(
                 source_type="manual_document",
@@ -2793,6 +2836,7 @@ class RagService:
                     value,
                     page or 1,
                     section or "Document text",
+                    {},
                 )
                 for value, page, section, _, _ in await self._chunks.list_source_text(
                     source_type="manual_document",
@@ -2801,8 +2845,7 @@ class RagService:
                 )
             ]
         else:
-            pages = [(1, redact_pii(_flatten_content(module_content), ()))]
-            raw_chunks = chunks_from_pages(pages)
+            raw_chunks = structured_manual_chunks(module_content)
         if not raw_chunks:
             return
         stored_chunks: list[tuple[str, int | None, str | None, dict[str, Any], int]] = [
@@ -2810,10 +2853,19 @@ class RagService:
                 value,
                 page,
                 section,
-                {"title": source_document.title, "flow_key": source_document.flow_key},
+                {
+                    "title": source_document.title,
+                    "flow_key": source_document.flow_key,
+                    "version": source_document.version,
+                    "source_format": (
+                        "pdf" if module_content.get("source_format") == "pdf"
+                        else "structured_manual"
+                    ),
+                    **location,
+                },
                 count_tokens(value),
             )
-            for value, page, section in raw_chunks
+            for value, page, section, location in raw_chunks
         ]
         await self._statuses.set_status(
             source_type="manual_document",
@@ -2954,6 +3006,20 @@ class RagService:
                     citation["doc_code"] = chunk.metadata["doc_code"]
                 if chunk.metadata.get("document_name"):
                     citation["document_name"] = chunk.metadata["document_name"]
+            elif chunk.source_type == "manual_document":
+                citation["document_title"] = chunk.metadata.get("title", "Help manual")
+                citation["document_version"] = chunk.metadata.get("version")
+                page_fragment = (
+                    f"#page={chunk.page_number}" if chunk.page_number is not None else ""
+                )
+                citation["source_url"] = (
+                    f"/api/v1/chat/sources/manuals/{chunk.source_id}{page_fragment}"
+                )
+                citation["excerpt"] = chunk.chunk_text[:500]
+                if chunk.metadata.get("section_id"):
+                    citation["section_id"] = chunk.metadata["section_id"]
+                if chunk.metadata.get("heading_path"):
+                    citation["heading_path"] = chunk.metadata["heading_path"]
             citations.append(citation)
             document_label = " — ".join(
                 str(value)
@@ -2971,19 +3037,6 @@ class RagService:
             citations=citations,
             redact_values=redact_values,
         )
-
-
-def _flatten_content(value: Any) -> str:
-    """Convert nested manual JSON content into searchable text."""
-    if isinstance(value, dict):
-        return "\n".join(
-            f"{key}: {_flatten_content(item)}" for key, item in value.items() if item is not None
-        )
-    if isinstance(value, list):
-        return "\n".join(_flatten_content(item) for item in value)
-    if isinstance(value, str | int | float | bool):
-        return str(value)
-    return ""
 
 
 def _requested_metadata_fields(message: str) -> tuple[str, ...]:

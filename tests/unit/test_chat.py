@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from app.api.deps import get_chat_service
 from app.llm.base import GenerationResult, ModelConfig, TokenUsage
+from app.models.conversation import Conversation
 from app.models.message import Message
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.schemas.common import CurrentUser
@@ -94,6 +95,8 @@ async def test_response_endings_use_the_current_role_and_authorized_evidence() -
         '{"insight":"Among the listed policies, P-01 has the highest premium.",'
         '"follow_up":"Would you like me to review its coverage details?"}'
     )
+
+
     service = object.__new__(ChatService)
     service._provider = provider
     service._model_config = ModelConfig(model="stub")
@@ -123,6 +126,13 @@ async def test_response_endings_use_the_current_role_and_authorized_evidence() -
     payload = json.loads(provider.messages[1].content)
     assert payload["verified_role"] == "1"
     assert "P-01 total premium is 5000" in payload["authorized_evidence"]
+
+
+def test_fallback_intent_routes_indirect_purchase_questions_to_policy_data() -> None:
+    """Recognize purchase meaning even when the user omits the word policy."""
+    conversation = Conversation(user_id="user-1", policy_context={})
+
+    assert ChatService._fallback_intent("What have I purchased?", conversation, []) == "personal"
 
 
 def test_inline_next_question_becomes_a_guarded_structured_suggestion() -> None:
